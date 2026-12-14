@@ -1,43 +1,36 @@
 #!/usr/bin/env bash
-# overseas-node-tune.sh
-# 通用海外中转机 / 落地机保守网络调优工具
-# 支持：Debian / Ubuntu / 常见 systemd Linux
-# 特点：无并发限制、无 tc/HTB、无 DNS 修改、无业务重启、无常驻服务
-# 用法：
-#   bash overseas-node-tune.sh             # 交互菜单
-#   bash overseas-node-tune.sh check       # 只读诊断
-#   bash overseas-node-tune.sh apply       # 应用保守网络参数
-#   bash overseas-node-tune.sh ipv6 smart  # 检测双栈，不修改优先级
-#   bash overseas-node-tune.sh ipv6 ipv4   # IPv4 优先
-#   bash overseas-node-tune.sh ipv6 ipv6   # IPv6 优先（显式选择）
-#   bash overseas-node-tune.sh rollback    # 回滚本脚本写入的 sysctl 配置
-#   bash overseas-node-tune.sh speedtest   # 手动测速（需要系统已安装 speedtest）
-#
+# relay-landing-tune.sh
+# 面向中转机 / 落地机的 TCP/UDP 稳传、批量真连接与 IPv6 优先调优工具
+# 默认直接执行一键调优（无需回车/无需选菜单）；也可传参 check / ipv6 / rollback / menu
+
 set -Eeuo pipefail
-VERSION="1.0.0"
-APP="overseas-node-tune"
+
+VERSION="1.0.1"
+APP="relay-landing-tune"
 CONF_DIR="/etc/${APP}"
 SYSCTL_FILE="/etc/sysctl.d/99-${APP}.conf"
+LIMITS_FILE="/etc/security/limits.d/99-${APP}.conf"
 GAI_FILE="/etc/gai.conf"
 LOG_FILE="/var/log/${APP}.log"
 BACKUP_ROOT="/var/backups/${APP}"
-ROLE="auto"
-IPV6_POLICY="smart"
 
 log() {
   local msg="$*"
   printf '[%s] %s\n' "$(date '+%F %T')" "$msg" | tee -a "$LOG_FILE"
 }
-die() { log "ERROR: $*"; exit 1; }
-need_root() { [[ ${EUID:-$(id -u)} -eq 0 ]] || die "请使用 root 执行"; }
-have() { command -v "$1" >/dev/null 2>&1; }
-read_num() {
-  local f="$1" v
-  [[ -r "$f" ]] || { echo 0; return; }
-  v="$(cat "$f" 2>/dev/null || echo 0)"
-  [[ "$v" =~ ^[0-9]+$ ]] && echo "$v" || echo 0
+
+die() {
+  log "ERROR: $*"
+  exit 1
 }
-sysval() { sysctl -n "$1" 2>/dev/null || true; }
+
+need_root() {
+  [[ "${EUID:-$(id -u)}" -eq 0 ]] || die "请使用 root 权限执行"
+}
+
+have() {
+  command -v "$1" >/dev/null 2>&1
+}
 
 init_dirs() {
   mkdir -p "$CONF_DIR" "$BACKUP_ROOT"
@@ -45,285 +38,374 @@ init_dirs() {
   chmod 600 "$LOG_FILE" 2>/dev/null || true
 }
 
-detect_role() {
-  # 角色只用于输出提示；不按角色套用危险或限速参数。
-  if [[ "$ROLE" != "auto" ]]; then echo "$ROLE"; return; fi
-  echo "通用节点（角色未指定）"
-}
-
 mem_mb() {
   awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 1024
 }
-cpu_count() { getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1; }
+
+cpu_count() {
+  getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1
+}
 
 global_ipv4() {
-  ip -o -4 addr show scope global 2>/dev/null | awk '{print $4}' | head -n 3
+  ip -o -4 addr show scope global 2>/dev/null | awk '{print $2 ":" $4}' | head -n 5
 }
+
 global_ipv6() {
-  ip -o -6 addr show scope global 2>/dev/null | awk '{print $4}' | grep -v '^fe80:' | head -n 3
+  ip -o -6 addr show scope global 2>/dev/null | awk '!/tentative|deprecated/ {print $2 ":" $4}' | grep -v ' fe80:' | head -n 5
 }
-ipv4_route() { ip -4 route show default 2>/dev/null | head -n 1; }
-ipv6_route() { ip -6 route show default 2>/dev/null | head -n 1; }
+
+ipv4_route() {
+  ip -4 route show default 2>/dev/null | head -n 2
+}
+
+ipv6_route() {
+  ip -6 route show default 2>/dev/null | head -n 2
+}
 
 probe_tcp4() {
   if have curl; then
     curl -4 -fsS --connect-timeout 3 --max-time 5 https://www.cloudflare.com/cdn-cgi/trace >/dev/null 2>&1
-  elif have timeout && have bash; then
+  elif have timeout; then
     timeout 3 bash -c ':</dev/tcp/1.1.1.1/443' >/dev/null 2>&1
-  else return 2; fi
+  else
+    return 2
+  fi
 }
+
 probe_tcp6() {
   if have curl; then
     curl -6 -fsS --connect-timeout 3 --max-time 5 https://www.cloudflare.com/cdn-cgi/trace >/dev/null 2>&1
   elif have timeout; then
     timeout 3 bash -c ':</dev/tcp/2606:4700:4700::1111/443' >/dev/null 2>&1
-  else return 2; fi
-}
-
-check_ipv6() {
-  local addr route probe
-  addr="$(global_ipv6 || true)"
-  route="$(ipv6_route || true)"
-  echo "IPv4 全局地址：$(global_ipv4 | paste -sd ' ' -)"
-  echo "IPv4 默认路由：$(ipv4_route || echo 无)"
-  echo "IPv6 全局地址：${addr:-无}"
-  echo "IPv6 默认路由：${route:-无}"
-  if [[ -n "$addr" && -n "$route" ]]; then
-    if probe_tcp6; then probe="IPv6 TCP/HTTPS 外网探测：成功"
-    else probe="IPv6 TCP/HTTPS 外网探测：失败或探测目标不可达"; fi
   else
-    probe="IPv6 TCP/HTTPS 外网探测：跳过（缺少全局地址或默认路由）"
+    return 2
   fi
-  echo "$probe"
-  if probe_tcp4; then echo "IPv4 TCP/HTTPS 外网探测：成功"
-  else echo "IPv4 TCP/HTTPS 外网探测：失败或探测目标不可达"; fi
-  echo "当前 getaddrinfo 地址优先级（gai.conf 自定义项）："
-  grep -Ev '^[[:space:]]*(#|$)' "$GAI_FILE" 2>/dev/null | head -n 20 || echo "无自定义项/文件不存在"
-  echo "说明：单个探测目标失败不代表整条协议不可用；本脚本不会自动关闭任何 IP 协议。"
 }
 
-backup_file() {
-  local f="$1" stamp dest
+inspect_dns() {
+  echo "--- 当前 DNS 配置 ---"
+  if [[ -e /etc/resolv.conf ]]; then
+    if [[ -L /etc/resolv.conf ]]; then
+      echo "/etc/resolv.conf -> $(readlink -f /etc/resolv.conf 2>/dev/null || readlink /etc/resolv.conf)"
+    else
+      echo "/etc/resolv.conf : 普通文件"
+    fi
+    grep -E '^[[:space:]]*(nameserver|search|options)\b' /etc/resolv.conf 2>/dev/null || true
+  else
+    echo "/etc/resolv.conf : 不存在"
+  fi
+  if have resolvectl; then
+    local rc
+    rc="$(resolvectl status 2>/dev/null | grep -E '(Link |DNS Servers|Current DNS Server|DNS Domain)' | head -n 12 || true)"
+    [[ -n "$rc" ]] && echo "systemd-resolved:" && printf '  %s\n' $rc
+  fi
+}
+
+inspect_dual_stack() {
+  echo "--- 网卡与 IPv4 / IPv6 检测 ---"
+  local v4_addr v6_addr v4_rt v6_rt
+  v4_addr="$(global_ipv4 | paste -sd ', ' - || true)"
+  v6_addr="$(global_ipv6 | paste -sd ', ' - || true)"
+  v4_rt="$(ipv4_route | paste -sd ' | ' - || true)"
+  v6_rt="$(ipv6_route | paste -sd ' | ' - || true)"
+
+  echo "IPv4 全局地址 : ${v4_addr:-无}"
+  echo "IPv4 默认路由 : ${v4_rt:-无}"
+  echo "IPv6 全局地址 : ${v6_addr:-无}"
+  echo "IPv6 默认路由 : ${v6_rt:-无}"
+
+  if [[ -n "$v4_addr" && -n "$v4_rt" ]]; then
+    if probe_tcp4; then
+      echo "IPv4 外网探测 : 正常"
+    else
+      echo "IPv4 外网探测 : 失败或目标不可达"
+    fi
+  else
+    echo "IPv4 外网探测 : 跳过（缺少地址或默认路由）"
+  fi
+
+  if [[ -n "$v6_addr" && -n "$v6_rt" ]]; then
+    if probe_tcp6; then
+      echo "IPv6 外网探测 : 正常"
+    else
+      echo "IPv6 外网探测 : 失败或目标不可达"
+    fi
+  else
+    echo "IPv6 外网探测 : 跳过（缺少全局地址或默认路由）"
+  fi
+
+  echo "gai.conf 生效项:"
+  grep -Ev '^[[:space:]]*(#|$)' "$GAI_FILE" 2>/dev/null || echo "  (无自定义项/文件不存在)"
+}
+
+backup_target() {
+  local f="$1" prefix="${2:-}" stamp base dest
   stamp="$(date +%Y%m%d-%H%M%S)"
-  dest="$BACKUP_ROOT/$(basename "$f").$stamp"
-  if [[ -e "$f" ]]; then cp -a "$f" "$dest"; else : > "$dest.absent"; fi
+  base="$(basename "$f")"
+  if [[ -n "$prefix" ]]; then
+    dest="${BACKUP_ROOT}/${prefix}-${base}.${stamp}"
+  else
+    dest="${BACKUP_ROOT}/${base}.${stamp}"
+  fi
+  if [[ -e "$f" || -L "$f" ]]; then
+    cp -a "$f" "$dest"
+  else
+    : > "${dest}.absent"
+    dest="${dest}.absent"
+  fi
   echo "$dest"
 }
 
-check_status() {
-  echo "========== ${APP} v${VERSION} 只读诊断 =========="
-  echo "时间：$(date -Is 2>/dev/null || date)"
-  echo "系统：$(. /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-Linux}")"
-  echo "内核：$(uname -r)"
-  echo "角色：$(detect_role)"
-  echo "CPU：$(cpu_count) 核；内存：$(mem_mb) MB"
-  echo
-  echo "--- IPv4 / IPv6 ---"
-  check_ipv6
-  echo
-  echo "--- TCP 概况 ---"
-  ss -s 2>/dev/null || true
-  echo
-  echo "--- 监听队列 ---"
-  ss -lnt 2>/dev/null | head -n 30 || true
-  echo
-  echo "--- TCP 重传 / 队列丢弃计数（累计值） ---"
-  if have nstat; then
-    nstat -az 2>/dev/null | grep -E 'TcpRetransSegs|TcpExtListenOverflows|TcpExtListenDrops|TcpExtTCPSynRetrans|TcpExtTCPTimeouts' || true
-  else
-    grep -E 'TcpRetransSegs|ListenOverflows|ListenDrops|TCPSynRetrans|TCPTimeouts' /proc/net/netstat 2>/dev/null || true
-  fi
-  echo
-  echo "--- Conntrack（只读，不修改） ---"
-  echo "count=$(read_num /proc/sys/net/netfilter/nf_conntrack_count)"
-  echo "max=$(read_num /proc/sys/net/netfilter/nf_conntrack_max)"
-  echo
-  echo "--- 网卡统计 ---"
-  ip -s link 2>/dev/null || true
-  echo
-  echo "--- 当前关键参数 ---"
-  for k in net.ipv4.tcp_congestion_control net.core.default_qdisc net.core.somaxconn \
-           net.ipv4.tcp_max_syn_backlog net.core.netdev_max_backlog \
-           net.core.rmem_max net.core.wmem_max net.ipv4.tcp_rmem net.ipv4.tcp_wmem; do
-    printf '%-38s %s\n' "$k" "$(sysval "$k")"
+check_proxy_nofile_hints() {
+  local svc
+  for svc in v2node xray sing-box hysteria2 gost; do
+    if have systemctl && systemctl list-unit-files "${svc}.service" >/dev/null 2>&1; then
+      local lim
+      lim="$(systemctl show -p LimitNOFILE "${svc}.service" 2>/dev/null | cut -d= -f2 || true)"
+      echo "服务 ${svc}.service LimitNOFILE = ${lim:-未知}"
+    fi
   done
-  echo
-  echo "--- tc 规则（只读，不修改） ---"
-  tc qdisc show 2>/dev/null || true
-  echo
-  echo "--- 文件描述符 ---"
-  printf 'file-max: '; sysval fs.file-max
-  printf '进程打开文件数: '; ulimit -n
-  echo "诊断完成。累计计数需要结合一段时间内的增量判断，不能只看单次读数。"
 }
 
-apply_tuning() {
-  need_root
-  init_dirs
-  [[ -d /proc/sys ]] || die "未检测到 Linux /proc/sys"
-  local mem buffer backup
-  mem="$(mem_mb)"
-  # 根据内存设置保守的 socket buffer 上限；不设置每连接预分配量。
-  if (( mem < 1024 )); then buffer=2097152
-  elif (( mem < 4096 )); then buffer=4194304
-  else buffer=8388608
-  fi
-
-  if [[ -e "$SYSCTL_FILE" ]]; then
-    backup="$(backup_file "$SYSCTL_FILE")"
-    log "已备份旧配置：$backup"
-  else
-    backup="$(backup_file "$SYSCTL_FILE")"
-    log "已记录原配置不存在状态：$backup"
-  fi
-
-  cat > "$SYSCTL_FILE" <<EOF
-# Managed by ${APP} v${VERSION}
-# Conservative baseline. No TCP concurrency cap, no traffic shaping.
-# Socket buffer ceilings; not preallocated per connection.
-net.core.rmem_max = ${buffer}
-net.core.wmem_max = ${buffer}
-net.ipv4.tcp_rmem = 4096 131072 ${buffer}
-net.ipv4.tcp_wmem = 4096 131072 ${buffer}
-
-# Backlog capacity: queue ceilings only, not connection limits.
-net.core.somaxconn = 4096
-net.ipv4.tcp_max_syn_backlog = 8192
-net.core.netdev_max_backlog = 8192
-
-# Enable path MTU probing; leave TCP timeouts, port range and conntrack untouched.
-net.ipv4.tcp_mtu_probing = 1
-EOF
-
-  if sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null | tr ' ' '\n' | grep -qx bbr; then
-    echo 'net.ipv4.tcp_congestion_control = bbr' >> "$SYSCTL_FILE"
-    if modprobe sch_fq >/dev/null 2>&1 || [[ -d /sys/module/sch_fq ]]; then
-      echo 'net.core.default_qdisc = fq' >> "$SYSCTL_FILE"
-    fi
-  fi
-
-  log "写入保守参数：内存=${mem}MB，socket buffer 上限=${buffer} bytes"
-  if sysctl -p "$SYSCTL_FILE" >>"$LOG_FILE" 2>&1; then
-    log "sysctl 参数应用成功（未重启网络或业务进程）"
-  else
-    log "部分参数应用失败，请查看日志：$LOG_FILE"
-    return 1
-  fi
-
-  if sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null | tr ' ' '\n' | grep -qx bbr; then
-    log "BBR 已配置为持久参数（内核支持）"
-    if grep -q '^net.core.default_qdisc = fq$' "$SYSCTL_FILE"; then
-      log "默认 qdisc 已配置为 fq；未创建任何 tc/HTB 限速规则"
-    else
-      log "fq 不可用，保留原默认 qdisc"
-    fi
-  else
-    log "当前内核未报告 BBR 支持，保留原拥塞控制算法"
-  fi
-  log "完成。未设置 TCP 并发上限、未修改 Conntrack、未执行 tc 限速。"
-  log "未修改 DNS、/etc/resolv.conf、systemd-resolved、业务服务或网络服务。"
+check_status() {
+  echo "========== ${APP} v${VERSION} 诊断 =========="
+  echo "时间 : $(date -Is 2>/dev/null || date)"
+  echo "系统 : $(. /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-Linux}")"
+  echo "内核 : $(uname -r)"
+  echo "规格 : $(cpu_count) 核 / $(mem_mb) MB"
+  echo
+  inspect_dns
+  echo
+  inspect_dual_stack
+  echo
+  echo "--- 连接与队列状态 ---"
+  ss -s 2>/dev/null || true
+  echo "当前 ulimit -n : $(ulimit -n 2>/dev/null || echo 未知)"
+  echo "fs.file-max    : $(sysctl -n fs.file-max 2>/dev/null || echo 未知)"
+  check_proxy_nofile_hints
+  echo
+  echo "--- 关键内核参数 ---"
+  for k in net.ipv4.tcp_congestion_control net.core.default_qdisc \
+           net.core.somaxconn net.ipv4.tcp_max_syn_backlog net.core.netdev_max_backlog \
+           net.core.rmem_max net.core.wmem_max net.ipv4.tcp_rmem net.ipv4.tcp_wmem \
+           net.ipv4.ip_local_port_range net.ipv4.tcp_tw_reuse net.ipv4.tcp_mtu_probing; do
+    printf '%-36s %s\n' "$k" "$(sysctl -n "$k" 2>/dev/null || echo '未读取')"
+  done
 }
 
 set_ipv6_policy() {
   need_root
   init_dirs
-  local policy="${1:-smart}" addr route backup tmp
-  case "$policy" in smart|ipv4|ipv6) ;;
-    *) die "IPv6 策略只支持 smart / ipv4 / ipv6" ;;
+  local policy="${1:-auto}" quiet="${2:-0}"
+
+  if [[ "$quiet" != "1" ]]; then
+    inspect_dns
+    echo
+    inspect_dual_stack
+  fi
+
+  if [[ "$policy" == "auto" ]]; then
+    local v6_addr v6_rt
+    v6_addr="$(global_ipv6 || true)"
+    v6_rt="$(ipv6_route || true)"
+    if [[ -n "$v6_addr" && -n "$v6_rt" ]] && probe_tcp6; then
+      policy="ipv6"
+      log "检测到可用全局 IPv6 且外网探测正常，自动选择 IPv6 优先"
+    else
+      log "未检测到可用全局 IPv6 或外网探测未通过，保持当前地址优先级不变"
+      return 0
+    fi
+  fi
+
+  case "$policy" in
+    ipv6)
+      local v6_addr v6_rt
+      v6_addr="$(global_ipv6 || true)"
+      v6_rt="$(ipv6_route || true)"
+      [[ -n "$v6_addr" && -n "$v6_rt" ]] || die "未检测到 IPv6 全局地址或默认路由，取消设置 IPv6 优先"
+      probe_tcp6 || die "IPv6 外网探测失败，取消设置 IPv6 优先"
+      ;;
+    ipv4)
+      ;;
+    *)
+      die "不支持的策略: $policy（仅支持 auto / ipv6 / ipv4）"
+      ;;
   esac
-  echo "当前双栈检测："
-  check_ipv6
-  if [[ "$policy" == "smart" ]]; then
-    log "smart：仅检测，不改写 /etc/gai.conf；保留系统原有地址选择行为。"
-    return 0
-  fi
-  if [[ "$policy" == "ipv6" ]]; then
-    addr="$(global_ipv6 || true)"; route="$(ipv6_route || true)"
-    [[ -n "$addr" && -n "$route" ]] || die "没有检测到 IPv6 全局地址和默认路由；拒绝设置 IPv6 优先"
-    probe_tcp6 || die "IPv6 外网 TCP 探测失败；拒绝设置 IPv6 优先"
-  fi
-  backup="$(backup_file "$GAI_FILE")"
-  log "已备份 gai.conf：$backup"
+
+  local bak tmp
+  bak="$(backup_target "$GAI_FILE" "gai")"
+  log "已备份 ${GAI_FILE} -> ${bak}"
   tmp="$(mktemp)"
   if [[ -f "$GAI_FILE" ]]; then
-    # 删除本脚本之前写入的策略块，保留其他系统配置。
-    awk '/^# BEGIN overseas-node-tune IPv6 policy$/{skip=1;next}
-         /^# END overseas-node-tune IPv6 policy$/{skip=0;next}
+    awk '/^# BEGIN relay-landing-tune IPv6 policy$/{skip=1;next}
+         /^# END relay-landing-tune IPv6 policy$/{skip=0;next}
          !skip{print}' "$GAI_FILE" > "$tmp"
   fi
+
   {
     cat "$tmp" 2>/dev/null || true
-    echo
-    echo "# BEGIN overseas-node-tune IPv6 policy"
+    echo ""
+    echo "# BEGIN relay-landing-tune IPv6 policy"
     if [[ "$policy" == "ipv6" ]]; then
-      echo "precedence ::/0  100"
-      echo "precedence ::ffff:0:0/96  10"
+      echo "precedence ::/0 40"
+      echo "precedence ::ffff:0:0/96 10"
     else
-      echo "precedence ::ffff:0:0/96  100"
-      # Keep IPv6 at its standard lower precedence.
-      echo "precedence ::/0  40"
+      echo "precedence ::ffff:0:0/96 100"
+      echo "precedence ::/0 40"
     fi
-    echo "# END overseas-node-tune IPv6 policy"
+    echo "# END relay-landing-tune IPv6 policy"
   } > "$GAI_FILE"
   rm -f "$tmp"
-  log "已设置 ${policy} 地址优先级。IPv4/IPv6 均未禁用；部分应用可能使用自己的 DNS/地址选择逻辑。"
+  log "已更新 ${GAI_FILE} 为 ${policy} 优先"
 }
 
-rollback() {
+apply_tuning() {
   need_root
   init_dirs
-  local latest=""
-  latest="$(find "$BACKUP_ROOT" -maxdepth 1 -type f -name '99-overseas-node-tune.conf.*' -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n1 | cut -d' ' -f2-)"
-  if [[ -n "$latest" ]]; then
-    if [[ "$latest" == *.absent ]]; then
+  [[ -d /proc/sys ]] || die "未检测到 /proc/sys"
+
+  inspect_dns
+  echo
+  inspect_dual_stack
+  echo
+
+  if [[ "${PREFER_IPV6_ON_APPLY:-1}" == "1" ]]; then
+    set_ipv6_policy "auto" "1"
+    echo
+  fi
+
+  local mem buf file_max
+  mem="$(mem_mb)"
+  if (( mem < 1024 )); then
+    buf=4194304      # 4MB
+    file_max=262144
+  elif (( mem < 4096 )); then
+    buf=8388608      # 8MB
+    file_max=524288
+  else
+    buf=16777216     # 16MB
+    file_max=1048576
+  fi
+
+  local bak_sys bak_lim
+  bak_sys="$(backup_target "$SYSCTL_FILE" "sysctl")"
+  bak_lim="$(backup_target "$LIMITS_FILE" "limits")"
+  log "已备份 sysctl -> ${bak_sys}"
+  log "已备份 limits -> ${bak_lim}"
+
+  cat > "$SYSCTL_FILE" <<EOF
+# Managed by ${APP} v${VERSION}
+# 目标：中转机/落地机 TCP/UDP 稳传与批量真连接低超时
+
+# 适度缓冲上限（兼顾 TCP 吞吐、UDP 突发与排队延迟）
+net.core.rmem_max = ${buf}
+net.core.wmem_max = ${buf}
+net.ipv4.tcp_rmem = 4096 131072 ${buf}
+net.ipv4.tcp_wmem = 4096 131072 ${buf}
+
+# 监听与网卡积压队列，缓解突发批量真连接排队
+net.core.somaxconn = 8192
+net.ipv4.tcp_max_syn_backlog = 16384
+net.core.netdev_max_backlog = 16384
+
+# 端口复用与本地端口范围，减少短连/测速端口耗尽
+net.ipv4.ip_local_port_range = 1024 65535
+net.ipv4.tcp_tw_reuse = 1
+net.ipv4.tcp_fin_timeout = 15
+net.ipv4.tcp_mtu_probing = 1
+
+# 系统级文件描述符上限
+fs.file-max = ${file_max}
+EOF
+
+  if sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null | tr ' ' '\n' | grep -qx bbr; then
+    echo "net.ipv4.tcp_congestion_control = bbr" >> "$SYSCTL_FILE"
+    if modprobe sch_fq >/dev/null 2>&1 || [[ -d /sys/module/sch_fq ]]; then
+      echo "net.core.default_qdisc = fq" >> "$SYSCTL_FILE"
+    fi
+  fi
+
+  cat > "$LIMITS_FILE" <<EOF
+# Managed by ${APP} v${VERSION}
+- soft nofile 1048576
+- hard nofile 1048576
+root soft nofile 1048576
+root hard nofile 1048576
+EOF
+
+  sysctl --system >>"$LOG_FILE" 2>&1 || sysctl -p "$SYSCTL_FILE" >>"$LOG_FILE" 2>&1
+  ulimit -n 1048576 2>/dev/null || true
+
+  log "调优完成（内存=${mem}MB，缓冲上限=${buf} bytes，somaxconn=8192，nofile=1048576）"
+  log "未修改 DNS、未添加 tc 限速、未重启网络或业务服务"
+  check_proxy_nofile_hints
+}
+
+rollback_all() {
+  need_root
+  init_dirs
+
+  local latest_sys latest_lim latest_gai
+  latest_sys="$(ls -t "${BACKUP_ROOT}"/sysctl-99-${APP}.conf.* "${BACKUP_ROOT}"/99-${APP}.conf.* 2>/dev/null | head -n 1 || true)"
+  if [[ -n "$latest_sys" ]]; then
+    if [[ "$latest_sys" == *.absent ]]; then
       rm -f "$SYSCTL_FILE"
-      log "已回滚：删除本脚本生成的 sysctl 配置（原文件不存在）"
+      log "已移除 ${SYSCTL_FILE}（原文件不存在）"
     else
-      cp -a "$latest" "$SYSCTL_FILE"
-      sysctl -p "$SYSCTL_FILE" >>"$LOG_FILE" 2>&1 || true
-      log "已恢复 sysctl 配置备份：$latest"
+      cp -a "$latest_sys" "$SYSCTL_FILE"
+      log "已恢复 ${SYSCTL_FILE} <- ${latest_sys}"
     fi
   else
     rm -f "$SYSCTL_FILE"
-    log "未找到备份，已删除本脚本 sysctl 配置文件"
   fi
-  log "注意：BBR/qdisc 的运行时值可能仍保持启用状态；如需恢复，请按诊断时记录的原值手动恢复。"
-}
 
-manual_speedtest() {
-  echo "手动测速会占用带宽并可能影响在线用户，请避开业务高峰。"
-  if ! have speedtest; then
-    echo "未检测到 speedtest CLI。本脚本不会自动安装测速软件。"
-    return 1
+  latest_lim="$(ls -t "${BACKUP_ROOT}"/limits-99-${APP}.conf.* 2>/dev/null | head -n 1 || true)"
+  if [[ -n "$latest_lim" ]]; then
+    if [[ "$latest_lim" == *.absent ]]; then
+      rm -f "$LIMITS_FILE"
+      log "已移除 ${LIMITS_FILE}（原文件不存在）"
+    else
+      cp -a "$latest_lim" "$LIMITS_FILE"
+      log "已恢复 ${LIMITS_FILE} <- ${latest_lim}"
+    fi
+  else
+    rm -f "$LIMITS_FILE"
   fi
-  read -r -p "确认现在执行测速？输入 YES 继续：" answer
-  [[ "$answer" == "YES" ]] || { echo "已取消"; return 0; }
-  speedtest
+
+  latest_gai="$(ls -t "${BACKUP_ROOT}"/gai-gai.conf.* "${BACKUP_ROOT}"/gai.conf.* 2>/dev/null | head -n 1 || true)"
+  if [[ -n "$latest_gai" ]]; then
+    if [[ "$latest_gai" == *.absent ]]; then
+      rm -f "$GAI_FILE"
+      log "已移除 ${GAI_FILE}（原文件不存在）"
+    else
+      cp -a "$latest_gai" "$GAI_FILE"
+      log "已恢复 ${GAI_FILE} <- ${latest_gai}"
+    fi
+  fi
+
+  sysctl --system >>"$LOG_FILE" 2>&1 || true
+  log "回滚完成"
 }
 
 menu() {
   while true; do
     echo
     echo "====== ${APP} v${VERSION} ======"
-    echo "1) 只读诊断（推荐先执行）"
-    echo "2) 应用保守网络调优（BBR/fq + 温和队列/Buffer）"
-    echo "3) IPv4/IPv6 智能检测（不修改优先级）"
-    echo "4) 设置 IPv6 优先（需 IPv6 实际可用）"
-    echo "5) 设置 IPv4 优先"
-    echo "6) 手动测速（需已安装 speedtest）"
-    echo "7) 回滚本脚本 sysctl 配置"
+    echo "1) 诊断（查 DNS、检 IPv6 网卡/路由、看队列与句柄）"
+    echo "2) 一键调优（查 DNS/检 v6 -> 有 v6 设优先 -> 调缓冲/队列/nofile）"
+    echo "3) 设为 IPv6 优先（需全局 IPv6 与外网探测通过）"
+    echo "4) 设为 IPv4 优先"
+    echo "5) 回滚调优与 gai.conf 备份"
     echo "0) 退出"
-    read -r -p "请选择：" choice
-    case "$choice" in
+    read -r -p "请选择 [默认 1]: " c
+    case "${c:-1}" in
       1) check_status ;;
-      2) read -r -p "确认应用系统网络参数？输入 YES：" a; [[ "$a" == YES ]] && apply_tuning || true ;;
-      3) set_ipv6_policy smart ;;
-      4) set_ipv6_policy ipv6 ;;
-      5) set_ipv6_policy ipv4 ;;
-      6) manual_speedtest ;;
-      7) rollback ;;
+      2) apply_tuning ;;
+      3) set_ipv6_policy ipv6 ;;
+      4) set_ipv6_policy ipv4 ;;
+      5) rollback_all ;;
       0) exit 0 ;;
-      *) echo "无效选项" ;;
+      *) echo "无效输入" ;;
     esac
   done
 }
@@ -331,14 +413,14 @@ menu() {
 main() {
   need_root
   init_dirs
-  case "${1:-menu}" in
-    check) check_status ;;
+  case "${1:-apply}" in
     apply) apply_tuning ;;
-    ipv6) set_ipv6_policy "${2:-smart}" ;;
-    rollback) rollback ;;
-    speedtest) manual_speedtest ;;
-    menu|"") menu ;;
-    *) echo "用法：$0 [check|apply|ipv6 smart|ipv6 ipv4|ipv6 ipv6|rollback|speedtest]"; exit 2 ;;
+    check) check_status ;;
+    ipv6) set_ipv6_policy "${2:-auto}" ;;
+    rollback) rollback_all ;;
+    menu) menu ;;
+    *) echo "用法: $0 [apply|check|ipv6 auto|ipv6 ipv6|ipv6 ipv4|rollback|menu]"; exit 2 ;;
   esac
 }
+
 main "$@"
