@@ -2,8 +2,7 @@
 # auto-tune.sh —— 一键安装/运行入口（bash 外壳 + 内嵌 Python payload）
 #
 # 用法：
-#   bash auto-tune.sh
-#   bash <(curl -Ls https://raw.githubusercontent.com/mfxyoffice-source/auto-tune/main/auto-tune.sh)
+#   bash <(curl -sL https://raw.githubusercontent.com/mfxyoffice-source/bbr-dns/main/bbr+dns)
 #
 set -Eeuo pipefail
 INSTALL_DIR="/opt/auto-tune"
