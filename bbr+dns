@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# auto-tune.sh —— 一键安装/运行入口（bash 外壳 + 内嵌 Python payload）
+# auto-tune.sh —— 一键安装/运行入口（bash 外壳 + 内嵌 Python payload + 可选 10s 自动守护）
 #
 # 用法：
 #   bash <(curl -sL https://raw.githubusercontent.com/mfxyoffice-source/bbr-dns/main/bbr+dns)
@@ -8,6 +8,8 @@ set -Eeuo pipefail
 INSTALL_DIR="/opt/auto-tune"
 CONFIG_DIR="/etc/auto-tune"
 PY_PATH="$INSTALL_DIR/auto-tune.py"
+WATCH_SCRIPT="/usr/local/bin/auto-tune-watch.sh"
+WATCH_SERVICE="/etc/systemd/system/auto-tune-watch.service"
 
 if [[ "$(id -u)" -ne 0 ]]; then
     echo "请用 root 权限运行：sudo bash auto-tune.sh" >&2
@@ -118,32 +120,25 @@ cat > "$PY_PATH" <<'PYEOF'
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-auto-tune.py — 单文件版 VPS 网络调优工具（不含出口限速功能）
+auto-tune.py — 单文件版 VPS 网络调优工具（不含出口限速功能，支持 10s 自动校准守护）
 
 集成能力：
   1. BBR / 拥塞控制调优（check / enable-bbr）
   2. TCP buffer / conntrack 表 / tcp_max_orphans / 常规网络参数调优（tune-sysctl）
   3. 真实带宽探测（speedtest），用 Ookla 官方 CLI 多线程实测，没装会自动安装（需要 root）
   4. 本地 DNS 缓存（dns-cache），基于 unbound，按 CPU/内存自动分配线程数和缓存大小
-
-已移除的功能：不再包含任何 tc / htb 出口带宽限速、AIMD 动态调速、
-优先级 IP 分流、systemd 常驻限速服务。这个版本只负责"调优"，不负责"限速"。
+  5. 每 10 秒自动检查与校准守护（watch enable / disable / status）
 
 设计原则：
   - 默认只读、只打印计划，不改配置；任何真正下发变更的动作都需要显式 --apply。
   - 改 sysctl / DNS 前自动备份，可回滚。
   - 单文件、仅使用 Python 标准库，不需要 pip / PyPI / 第三方 Python 包。
-  - 启动时自动尝试安装 Python3；若 Python3 和系统软件源都不可用，则退回纯 Bash 核心调优模式。
-  - 测速只用 Ookla 官方 CLI；没装会在需要测速时尝试安装（需要
-    root 和能访问 packagecloud.io），实在装不上则跳过测速，直接退回网卡自报/历史记录/保守默认值，
-    不会中断整个调优流程。
+  - 测速只用 Ookla 官方 CLI；没装会在需要测速时尝试安装（需要 root 和能访问 packagecloud.io），
+    实在装不上则按参数决定是否跳过测速或降级兜底，不会中断整个调优流程。
   - 先测速、再调优：auto 命令固定顺序是"实测带宽 -> 开 BBR -> 调 sysctl"，
     buffer 分档用的是测出来的真实数字，而不是虚拟网卡自己虚报的速率。
-  - 交互菜单直接回车 = 执行「全自动调优」这整条链路（测速+装CLI+开BBR+调sysctl），
-    中途不再需要额外确认。
-  - dns-cache 默认只允许本机（127.0.0.0/8、::1/128）查询，绝不默认开放给公网——
-    开放给 0.0.0.0/0 的递归解析器很容易被当成 DNS 放大攻击的跳板，云厂商也可能因此封号。
-    如果确实需要给内网其他机器提供服务，用 --allow-cidr 显式加白名单网段。
+  - dns-cache 默认只允许本机（127.0.0.0/8、::1/128）查询，绝不默认开放给公网；
+    如需给内网其他机器提供服务，用 --allow-cidr 显式加白名单网段。
 """
 
 import argparse
@@ -164,6 +159,9 @@ SYSCTL_BACKUP_DIR = "/etc/auto-tune/sysctl-backup"
 SYSCTL_TUNE_FILE = "/etc/sysctl.d/99-auto-tune.conf"
 SYSCTL_EXTRA_FILE = "/etc/sysctl.d/98-auto-tune-extra.conf"
 MODULES_LOAD_FILE = "/etc/modules-load.d/auto-tune-nf-conntrack.conf"
+
+WATCH_SCRIPT = "/usr/local/bin/auto-tune-watch.sh"
+WATCH_SERVICE = "/etc/systemd/system/auto-tune-watch.service"
 
 UNBOUND_CONF = "/etc/unbound/unbound.conf"
 UNBOUND_BACKUP_DIR = "/etc/auto-tune/unbound-backup"
@@ -287,6 +285,91 @@ def get_unbound_status():
     return active if active else "已安装但状态未知"
 
 
+def get_watch_status():
+    if not shutil.which("systemctl"):
+        return "无 systemd"
+    active = run("systemctl is-active auto-tune-watch.service 2>/dev/null", check=False).strip()
+    enabled = run("systemctl is-enabled auto-tune-watch.service 2>/dev/null", check=False).strip()
+    return f"{active or 'inactive'} (开机自启: {enabled or 'unknown'})"
+
+
+def do_enable_watch(apply=True):
+    require_root()
+    if not shutil.which("systemctl"):
+        logging.error("未检测到 systemctl，无法注册每 10 秒守护服务")
+        return False
+
+    watch_body = """#!/usr/bin/env bash
+set -u
+
+EXTRA_CONF="/etc/sysctl.d/98-auto-tune-extra.conf"
+EXPECTED_ORPHANS=$(awk -F'=' '/^net\\.ipv4\\.tcp_max_orphans/ {gsub(/[[:space:]]/, "", $2); print $2; exit}' "$EXTRA_CONF" 2>/dev/null)
+EXPECTED_ORPHANS=${EXPECTED_ORPHANS:-65536}
+
+while true; do
+  if [ -f "$EXTRA_CONF" ]; then
+    parsed=$(awk -F'=' '/^net\\.ipv4\\.tcp_max_orphans/ {gsub(/[[:space:]]/, "", $2); print $2; exit}' "$EXTRA_CONF" 2>/dev/null)
+    if [ -n "${parsed:-}" ]; then
+      EXPECTED_ORPHANS="$parsed"
+    fi
+  fi
+  cur_orphans=$(sysctl -n net.ipv4.tcp_max_orphans 2>/dev/null || echo 0)
+  if [ "$cur_orphans" != "$EXPECTED_ORPHANS" ]; then
+    sysctl -w "net.ipv4.tcp_max_orphans=${EXPECTED_ORPHANS}" >/dev/null 2>&1 || true
+    [ -f "$EXTRA_CONF" ] && sysctl -p "$EXTRA_CONF" >/dev/null 2>&1 || true
+  fi
+  sleep 10
+done
+"""
+
+    unit_body = f"""[Unit]
+Description=Auto Tune Sysctl Watchdog Every 10s
+After=network.target
+
+[Service]
+Type=simple
+ExecStart={WATCH_SCRIPT}
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+    if not apply:
+        logging.info("[dry-run] 将创建 %s 与 %s（每 10 秒自动校准）", WATCH_SCRIPT, WATCH_SERVICE)
+        return False
+
+    os.makedirs(os.path.dirname(WATCH_SCRIPT), exist_ok=True)
+    with open(WATCH_SCRIPT, "w") as f:
+        f.write(watch_body)
+    os.chmod(WATCH_SCRIPT, 0o755)
+
+    with open(WATCH_SERVICE, "w") as f:
+        f.write(unit_body)
+
+    run("systemctl daemon-reload", check=False)
+    run("systemctl enable --now auto-tune-watch.service", check=False)
+    logging.info("已启用并启动每 10 秒自动检查/校准服务: auto-tune-watch.service")
+    return True
+
+
+def do_disable_watch():
+    require_root()
+    run("systemctl disable --now auto-tune-watch.service 2>/dev/null || true", check=False)
+    run("systemctl daemon-reload 2>/dev/null || true", check=False)
+    logging.info("已停止并禁用 auto-tune-watch.service")
+
+
+def cmd_watch(args):
+    if args.action == "enable":
+        do_enable_watch(apply=True)
+    elif args.action == "disable":
+        do_disable_watch()
+    else:
+        print(f"10s 自动守护状态: {get_watch_status()}")
+
+
 def cmd_check(args):
     print("=" * 70)
     print("只读检查，不会修改任何配置")
@@ -301,6 +384,7 @@ def cmd_check(args):
     print(f"BBR 是否已启用      : {'是' if bbr_active else '否'}")
     print(f"Ookla speedtest CLI : {'已安装 (' + get_ookla_binary() + ')' if get_ookla_binary() else '未安装'}")
     print(f"unbound (本地DNS)   : {get_unbound_status()}")
+    print(f"10s 自动守护服务    : {get_watch_status()}")
     try:
         with open(RESOLV_CONF) as f:
             resolv_head = f.readline().strip()
@@ -978,6 +1062,9 @@ def cmd_auto(args):
             disable_systemd_resolved=not args.no_disable_systemd_resolved,
         )
 
+    if args.enable_watch:
+        do_enable_watch(apply=True)
+
     install_self()
 
     if args.link_mbit:
@@ -991,7 +1078,7 @@ def cmd_auto(args):
 
     print(f"""
 ======================================================================
-全自动调优完成（先测速、再调优：BBR + sysctl{' + DNS缓存' if args.with_dns_cache else ''}，不含限速）。
+全自动调优完成（先测速、再调优：BBR + sysctl{' + DNS缓存' if args.with_dns_cache else ''}{' + 10s守护' if args.enable_watch else ''}，不含限速）。
 
 带宽依据    : {speed_mbit}mbit（来源: {speed_source}，仅用于 TCP buffer 分档）
 查看当前状态: python3 {os.path.join(INSTALL_DIR, "auto-tune.py")} check
@@ -1015,12 +1102,14 @@ def run_menu():
     require_root()
     print("""
 ======================================================================
-  auto-tune — VPS 网络调优（BBR + sysctl + 可选本地DNS缓存，不含限速）
+  auto-tune — VPS 网络调优（BBR + sysctl + 可选DNS缓存 + 可选10s守护）
 ======================================================================
-  1) 全自动调优   探测网卡/带宽 -> 开 BBR -> 调 sysctl  [默认]
-  2) 只读检查     查看当前 BBR / sysctl / DNS 状态，不改任何东西
-  3) 测速         安装/使用 Ookla CLI 测真实带宽，识别测速服务器信息
-  4) 本地 DNS 缓存 安装配置 unbound，仅监听本机，不对公网开放
+  1) 全自动调优        探测带宽 -> 开 BBR -> 调 sysctl  [默认]
+  2) 只读检查          查看当前 BBR / sysctl / DNS / 10s守护 状态
+  3) 测速              安装/使用 Ookla CLI 测真实带宽
+  4) 本地 DNS 缓存     安装配置 unbound，仅监听本机，不对公网开放
+  5) 开启 10s 自动校准 启用 systemd 守护，每 10 秒检查并恢复参数
+  6) 关闭 10s 自动校准 停止并禁用 10s 自动校准守护
   0) 退出
 ======================================================================""")
     raw = read_tty_line("请输入数字后回车（直接回车 = 1）: ")
@@ -1036,6 +1125,7 @@ def run_menu():
             no_speedtest=False, no_sysctl_tune=False, allow_fallback_speed=False,
             no_install_ookla=False, server_id=None,
             with_dns_cache=False, allow_cidr=[], no_disable_systemd_resolved=False,
+            enable_watch=False,
         ))
     elif choice == "2":
         cmd_check(argparse.Namespace())
@@ -1047,6 +1137,10 @@ def run_menu():
             apply=True, allow_cidr=[], no_disable_systemd_resolved=False,
             skip_latency_test=False, test_host=None,
         ))
+    elif choice == "5":
+        do_enable_watch(apply=True)
+    elif choice == "6":
+        do_disable_watch()
     elif choice == "0":
         print("已退出，未做任何修改。")
         sys.exit(0)
@@ -1056,10 +1150,10 @@ def run_menu():
 
 
 def main():
-    ap = argparse.ArgumentParser(description="auto-tune: BBR + sysctl + 可选本地DNS缓存（单文件版，不含限速）")
+    ap = argparse.ArgumentParser(description="auto-tune: BBR + sysctl + 可选本地DNS缓存 + 可选10s自动校准")
     sub = ap.add_subparsers(dest="command")
 
-    p_check = sub.add_parser("check", help="只读检查当前 BBR/sysctl/DNS 状态")
+    p_check = sub.add_parser("check", help="只读检查当前 BBR/sysctl/DNS/10s守护 状态")
     p_check.set_defaults(func=cmd_check)
 
     p_bbr = sub.add_parser("enable-bbr", help="开启 BBR + fq")
@@ -1072,7 +1166,7 @@ def main():
     p_sysctl.add_argument("--apply", action="store_true", help="真正写入并生效；不加则只打印计划")
     p_sysctl.set_defaults(func=cmd_tune_sysctl)
 
-    p_auto = sub.add_parser("auto", help="全自动：先测速、再调优 —— 探测带宽 -> 开 BBR -> 调 sysctl（不含限速）")
+    p_auto = sub.add_parser("auto", help="全自动：先测速、再调优 —— 探测带宽 -> 开 BBR -> 调 sysctl")
     p_auto.add_argument("--iface", help="手动指定网卡")
     p_auto.add_argument("--link-mbit", dest="link_mbit", type=int, help="手动指定链路速率(Mbit)，跳过测速")
     p_auto.add_argument("--max-orphans", dest="max_orphans", type=int, help="手动指定 net.ipv4.tcp_max_orphans 上限")
@@ -1086,6 +1180,8 @@ def main():
     p_auto.add_argument("--allow-cidr", dest="allow_cidr", action="append", help="配合 --with-dns-cache 放行信任网段")
     p_auto.add_argument("--no-disable-systemd-resolved", dest="no_disable_systemd_resolved", action="store_true",
                         help="不禁用 systemd-resolved，也不改 /etc/resolv.conf")
+    p_auto.add_argument("--enable-watch", dest="enable_watch", action="store_true",
+                        help="调优后同时启用每 10 秒自动检查/校准 systemd 守护")
     p_auto.set_defaults(func=cmd_auto)
 
     p_speedtest = sub.add_parser("speedtest", help="用 Ookla 官方 CLI 测一次真实上传/下载速度")
@@ -1102,6 +1198,10 @@ def main():
     p_dns.add_argument("--skip-latency-test", dest="skip_latency_test", action="store_true", help="跳过 ping 延迟测试")
     p_dns.add_argument("--test-host", dest="test_host", action="append", help="自定义延迟测试目标主机")
     p_dns.set_defaults(func=cmd_dns_cache)
+
+    p_watch = sub.add_parser("watch", help="管理每 10 秒自动检查与校准守护服务")
+    p_watch.add_argument("action", choices=["enable", "disable", "status"], help="启用、禁用或查看状态")
+    p_watch.set_defaults(func=cmd_watch)
 
     args = ap.parse_args()
     setup_logging()
