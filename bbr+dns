@@ -1,3 +1,9 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+mkdir -p /opt/auto-tune
+
+cat <<'PYEOF' > /opt/auto-tune/auto-tune.py
 #!/usr/bin/env python3
 """
 Auto-Tune Dynamic Network & Concurrency Optimizer (Max-Throughput & Max-Concurrency)
@@ -499,26 +505,22 @@ def compute_dynamic_targets(
     total_mb = mem_stats["total_mb"]
     avail_mb = mem_stats["avail_mb"]
     avail_ratio = mem_stats["avail_ratio"]
-    load_per_core = float(load_stats["load_per_core"])
 
     estab = tcp_stats["estab"]
     timewait = tcp_stats["timewait"]
     orphaned = tcp_stats["orphaned"]
 
-    # 1. 最大化策略下的链路能力上限：优先吃满基准带宽（测速/指定值），若网卡自报更高则取较高上限
     if iface_mbit and iface_mbit > 0:
         link_cap_mbit = max(100.0, float(base_mbit), float(iface_mbit))
     else:
         link_cap_mbit = max(100.0, float(base_mbit))
 
-    # 2. 最大化系数（默认 1.15 放大余量；仅在可用内存严重吃紧时做安全保护性回落）
     max_factor = 1.15
     if avail_ratio < 0.08 or avail_mb < 128:
         max_factor = 0.65
     elif avail_ratio < 0.15:
         max_factor = 0.85
 
-    # 3. 动态计算当前阶段允许的最大线路保证带宽上限（Mbps）
     raw_guaranteed_mbit = round(link_cap_mbit * max_factor, 1)
     prev_g = float(prev_targets.get("guaranteed_mbit", raw_guaranteed_mbit)) if prev_targets else raw_guaranteed_mbit
     max_bw_delta = max(100.0, prev_g * 0.50)
@@ -531,7 +533,6 @@ def compute_dynamic_targets(
         guaranteed_mbit = raw_guaranteed_mbit
     guaranteed_mbit = max(100.0, min(link_cap_mbit * 1.25, guaranteed_mbit))
 
-    # 4. 内存硬上限与高并发余量（优先拉高并发队列、跟踪表与孤儿连接上限）
     mem_gb = max(0.5, total_mb / 1024.0)
     max_conntrack_cap = int(min(2097152, max(131072, mem_gb * 65536)))
     max_orphan_cap = int(min(262144, max(32768, mem_gb * 32768)))
@@ -561,7 +562,6 @@ def compute_dynamic_targets(
     somaxconn = max(16384, min(65535, clamp_step(prev_so, raw_somaxconn, 0.50, 4096)))
     tcp_max_orphans = max(32768, min(max_orphan_cap, clamp_step(prev_or, raw_orphans, 0.50, 8192)))
 
-    # 5. 动态 Socket 缓冲上限（结合 guaranteed_mbit 与可用内存 1/4 软约束，上限 64MB）
     bw_buf_bytes = int((guaranteed_mbit / 8.0) * 1024 * 1024 * 0.5)
     mem_buf_cap = int((avail_mb * 1024 * 1024) / 4)
     raw_buf = max(16 * 1024 * 1024, min(67108864, bw_buf_bytes, mem_buf_cap))
@@ -581,7 +581,7 @@ def compute_dynamic_targets(
         "health_factor": max_factor,
         "tx_rate_mbit": round(tx_rate_mbit, 2),
         "rx_rate_mbit": round(rx_rate_mbit, 2),
-        "load_per_core": load_per_core,
+        "load_per_core": load_stats["load_per_core"],
         "load1": load_stats["load1"],
         "cores": load_stats["cores"],
         "total_mb": total_mb,
@@ -1098,3 +1098,7 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         logging.info("收到中断信号，退出")
         sys.exit(0)
+PYEOF
+
+chmod +x /opt/auto-tune/auto-tune.py
+exec python3 /opt/auto-tune/auto-tune.py "$@"
