@@ -1,1258 +1,691 @@
-#!/usr/bin/env bash
-# auto-tune.sh —— 一键安装/运行入口（bash 外壳 + 内嵌 Python payload + 默认自动开启 10s 守护）
-#
-# 用法：
-#   bash <(curl -sL https://raw.githubusercontent.com/mfxyoffice-source/bbr-dns/main/bbr+dns)
-#
-set -Eeuo pipefail
-INSTALL_DIR="/opt/auto-tune"
-CONFIG_DIR="/etc/auto-tune"
-PY_PATH="$INSTALL_DIR/auto-tune.py"
-WATCH_SCRIPT="/usr/local/bin/auto-tune-watch.sh"
-WATCH_SERVICE="/etc/systemd/system/auto-tune-watch.service"
-
-if [[ "$(id -u)" -ne 0 ]]; then
-    echo "请用 root 权限运行：sudo bash auto-tune.sh" >&2
-    exit 1
-fi
-
-install_python3() {
-    command -v python3 >/dev/null 2>&1 && return 0
-    echo "[环境] 未发现 Python3，尝试通过系统包管理器安装..."
-    if command -v apt-get >/dev/null 2>&1; then
-        export DEBIAN_FRONTEND=noninteractive
-        apt-get update || true
-        apt-get install -y python3 curl wget ca-certificates || true
-    elif command -v dnf >/dev/null 2>&1; then
-        dnf install -y python3 curl wget ca-certificates || true
-    elif command -v yum >/dev/null 2>&1; then
-        yum install -y python3 curl wget ca-certificates || true
-    elif command -v apk >/dev/null 2>&1; then
-        apk add --no-cache python3 curl wget ca-certificates || true
-    elif command -v zypper >/dev/null 2>&1; then
-        zypper --non-interactive refresh || true
-        zypper --non-interactive install python3 curl wget ca-certificates || true
-    else
-        echo "[环境] 未识别包管理器，跳过自动安装。"
-    fi
-    command -v python3 >/dev/null 2>&1
-}
-
-calc_bash_max_orphans() {
-    local mem_kb=0 mem_mb=0 target=65536
-    if [[ -r /proc/meminfo ]]; then
-        mem_kb=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)
-    fi
-    if [[ "$mem_kb" =~ ^[0-9]+$ ]] && [[ "$mem_kb" -gt 0 ]]; then
-        mem_mb=$(( mem_kb / 1024 ))
-        target=$(( mem_mb * 128 ))
-        if [[ "$target" -lt 16384 ]]; then
-            target=16384
-        elif [[ "$target" -gt 131072 ]]; then
-            target=131072
-        fi
-    fi
-    echo "$target"
-}
-
-setup_bash_watch() {
-    if ! command -v systemctl >/dev/null 2>&1; then
-        return 0
-    fi
-    cat > "$WATCH_SCRIPT" <<'WATCH_EOF'
-#!/usr/bin/env bash
-set -u
-
-EXTRA_CONF="/etc/sysctl.d/98-auto-tune-extra.conf"
-BBR_CONF="/etc/sysctl.d/99-auto-tune.conf"
-
-while true; do
-  if [ -f "$EXTRA_CONF" ]; then
-    expected=$(awk -F'=' '/^net\.ipv4\.tcp_max_orphans/ {gsub(/[[:space:]]/, "", $2); print $2; exit}' "$EXTRA_CONF" 2>/dev/null)
-    if [ -n "${expected:-}" ]; then
-      cur=$(sysctl -n net.ipv4.tcp_max_orphans 2>/dev/null || echo 0)
-      if [ "$cur" != "$expected" ]; then
-        sysctl -p "$EXTRA_CONF" >/dev/null 2>&1 || true
-      fi
-    fi
-  fi
-  if [ -f "$BBR_CONF" ]; then
-    cur_cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)
-    if [ "$cur_cc" != "bbr" ]; then
-      sysctl -p "$BBR_CONF" >/dev/null 2>&1 || true
-    fi
-  fi
-  sleep 10
-done
-WATCH_EOF
-    chmod +x "$WATCH_SCRIPT"
-
-    cat > "$WATCH_SERVICE" <<UNIT_EOF
-[Unit]
-Description=Auto Tune Sysctl Watchdog Every 10s
-After=network.target
-
-[Service]
-Type=simple
-ExecStart=${WATCH_SCRIPT}
-Restart=always
-RestartSec=3
-
-[Install]
-WantedBy=multi-user.target
-UNIT_EOF
-    systemctl daemon-reload >/dev/null 2>&1 || true
-    systemctl enable --now auto-tune-watch.service >/dev/null 2>&1 || true
-    echo "[守护] 已自动启动 10s 同步校准服务：auto-tune-watch.service"
-}
-
-shell_fallback_tune() {
-    echo "=============================================================="
-    echo "Python3 不可用，进入纯 Bash 兼容模式（不测速、不配置 DNS 缓存）"
-    echo "=============================================================="
-    mkdir -p "$CONFIG_DIR" /etc/sysctl.d /etc/modules-load.d
-    local cc="" avail="" max_orphans=""
-    max_orphans="$(calc_bash_max_orphans)"
-    if command -v sysctl >/dev/null 2>&1; then
-        avail="$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null || true)"
-        if ! grep -qw bbr <<< "$avail"; then
-            modprobe tcp_bbr 2>/dev/null || true
-            avail="$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null || true)"
-        fi
-        if grep -qw bbr <<< "$avail"; then
-            cat > /etc/sysctl.d/99-auto-tune.conf <<'BBR_EOF'
-# auto-tune fallback: BBR
-net.core.default_qdisc = fq
-net.ipv4.tcp_congestion_control = bbr
-BBR_EOF
-            echo tcp_bbr > /etc/modules-load.d/auto-tune-tcp-bbr.conf
-            sysctl --system >/dev/null 2>&1 || true
-            cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)"
-            echo "[BBR] 当前拥塞控制：${cc:-读取失败}"
-        else
-            echo "[BBR] 当前内核未发现 BBR 支持，跳过；不自动更换内核。"
-        fi
-        cat > /etc/sysctl.d/98-auto-tune-extra.conf <<SYSCTL_EOF
-# auto-tune fallback: conservative TCP tuning
-net.core.rmem_max = 16777216
-net.core.wmem_max = 16777216
-net.ipv4.tcp_rmem = 4096 87380 16777216
-net.ipv4.tcp_wmem = 4096 87380 16777216
-net.ipv4.tcp_fastopen = 3
-net.ipv4.tcp_mtu_probing = 1
-net.ipv4.tcp_tw_reuse = 1
-net.ipv4.tcp_fin_timeout = 15
-net.ipv4.tcp_keepalive_time = 300
-net.ipv4.tcp_max_orphans = ${max_orphans}
-net.ipv4.ip_local_port_range = 1024 65535
-net.core.somaxconn = 65535
-net.netfilter.nf_conntrack_max = 262144
-SYSCTL_EOF
-        modprobe nf_conntrack 2>/dev/null || true
-        echo nf_conntrack > /etc/modules-load.d/auto-tune-nf-conntrack.conf
-        sysctl --system >/dev/null 2>&1 || true
-        echo "[SYSCTL] 已写入保守参数（tcp_max_orphans=${max_orphans}）并尝试生效。"
-        setup_bash_watch
-    else
-        echo "[错误] 找不到 sysctl，无法执行内核网络调优。"
-        return 1
-    fi
-    echo "完成。"
-}
-
-if ! install_python3; then
-    shell_fallback_tune
-    exit $?
-fi
-
-mkdir -p "$INSTALL_DIR" "$CONFIG_DIR"
-cat > "$PY_PATH" <<'PYEOF'
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""
-auto-tune.py — 单文件版 VPS 网络调优工具（执行全自动调优时默认同步开启 10s 自动守护）
-"""
-
 import argparse
 import json
+import logging
 import os
 import re
 import shutil
 import subprocess
 import sys
-import logging
-from datetime import datetime
+import time
 
-LOG_PATH = "/var/log/auto-tune.log"
+LOG_FORMAT = "%(asctime)s [%(levelname)s] %(message)s"
 INSTALL_DIR = "/opt/auto-tune"
-CONFIG_DIR = "/etc/auto-tune"
-STATE_PATH = f"{CONFIG_DIR}/last-known-speed.mbit"
-SYSCTL_BACKUP_DIR = "/etc/auto-tune/sysctl-backup"
-SYSCTL_TUNE_FILE = "/etc/sysctl.d/99-auto-tune.conf"
-SYSCTL_EXTRA_FILE = "/etc/sysctl.d/98-auto-tune-extra.conf"
-MODULES_LOAD_FILE = "/etc/modules-load.d/auto-tune-nf-conntrack.conf"
-
-WATCH_SCRIPT = "/usr/local/bin/auto-tune-watch.sh"
-WATCH_SERVICE = "/etc/systemd/system/auto-tune-watch.service"
-
-UNBOUND_CONF = "/etc/unbound/unbound.conf"
-UNBOUND_BACKUP_DIR = "/etc/auto-tune/unbound-backup"
-RESOLV_CONF = "/etc/resolv.conf"
-RESOLV_BACKUP_DIR = "/etc/auto-tune/resolv-backup"
-
-DEFAULT_DNS_TEST_HOSTS = ["1.1.1.1", "8.8.8.8", "www.baidu.com"]
+TARGET_SCRIPT = os.path.join(INSTALL_DIR, "auto-tune.py")
+BACKUP_DIR = "/etc/auto-tune/sysctl-backup"
+LAST_SPEED_FILE = "/etc/auto-tune/last-known-speed.json"
+STATE_FILE = "/var/run/auto-tune-state.json"
+SYSCTL_BBR_FILE = "/etc/sysctl.d/90-auto-tune-bbr.conf"
+SYSCTL_MAIN_FILE = "/etc/sysctl.d/95-auto-tune.conf"
+SYSCTL_DYN_FILE = "/etc/sysctl.d/99-auto-tune-dynamic.conf"
+SERVICE_FILE = "/etc/systemd/system/auto-tune-watch.service"
+DNSMASQ_CONF = "/etc/dnsmasq.d/99-auto-tune.conf"
 
 
-def setup_logging():
-    handlers = [logging.StreamHandler(sys.stdout)]
+def run_cmd(cmd, timeout=20):
     try:
-        handlers.append(logging.FileHandler(LOG_PATH))
-    except (PermissionError, FileNotFoundError):
-        pass
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(message)s",
-        handlers=handlers,
-    )
-
-
-def run(cmd, check=True, timeout=10):
-    try:
-        result = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=timeout)
-        if check and result.returncode != 0:
-            logging.warning("命令失败: %s\nstderr: %s", cmd, result.stderr.strip())
-        return result.stdout
-    except subprocess.TimeoutExpired:
-        logging.warning("命令超时: %s", cmd)
-        return ""
+        p = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout,
+        )
+        return p.returncode, p.stdout.strip(), p.stderr.strip()
+    except Exception as e:
+        return 1, "", str(e)
 
 
 def require_root():
     if os.geteuid() != 0:
-        logging.error("需要 root 权限，请用 sudo 运行")
-        sys.exit(1)
+        raise PermissionError(f"请使用 root 权限运行此脚本（当前 euid={os.geteuid()}）")
 
 
-def get_self_path():
+def ensure_dirs():
+    for d in [INSTALL_DIR, BACKUP_DIR, os.path.dirname(LAST_SPEED_FILE), os.path.dirname(SYSCTL_DYN_FILE)]:
+        os.makedirs(d, exist_ok=True)
+
+
+def read_mem_mb():
+    mem_total_kb = 0
+    mem_avail_kb = 0
     try:
-        return os.path.realpath(__file__)
-    except NameError:
-        return None
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    mem_total_kb = int(line.split()[1])
+                elif line.startswith("MemAvailable:"):
+                    mem_avail_kb = int(line.split()[1])
+    except Exception:
+        pass
+    total_mb = max(256, mem_total_kb // 1024)
+    avail_mb = max(128, mem_avail_kb // 1024) if mem_avail_kb else max(128, total_mb // 2)
+    return total_mb, avail_mb
 
 
-def detect_pkg_manager():
-    if shutil.which("apt-get"):
-        return "apt"
-    if shutil.which("dnf"):
-        return "dnf"
-    if shutil.which("yum"):
-        return "yum"
-    if shutil.which("apk"):
-        return "apk"
-    if shutil.which("zypper"):
-        return "zypper"
+def read_load_per_core():
+    cores = os.cpu_count() or 1
+    try:
+        load1, _, _ = os.getloadavg()
+    except Exception:
+        load1 = 0.0
+    return load1 / max(1, cores), cores, load1
+
+
+def detect_default_iface():
+    rc, out, _ = run_cmd(["ip", "-o", "route", "show", "default"])
+    if rc == 0 and out:
+        m = re.search(r"\bdev\s+(\S+)", out)
+        if m:
+            return m.group(1)
     return None
 
 
-def install_packages(pkgs):
-    mgr = detect_pkg_manager()
-    if mgr == "apt":
-        run("apt-get update", check=False, timeout=120)
-        install_cmd = f"apt-get install -y {' '.join(pkgs)}"
-    elif mgr in ("dnf", "yum"):
-        install_cmd = f"{mgr} install -y {' '.join(pkgs)}"
-    elif mgr == "apk":
-        install_cmd = f"apk add --no-cache {' '.join(pkgs)}"
-    elif mgr == "zypper":
-        install_cmd = f"zypper --non-interactive install {' '.join(pkgs)}"
-    else:
-        logging.error("未识别到 apt/dnf/yum/apk/zypper，无法自动安装 %s，请手动安装", pkgs)
-        return False
+def detect_link_speed_mbit(iface):
+    if not iface:
+        return None
+    path = f"/sys/class/net/{iface}/speed"
     try:
-        out_ok = subprocess.run(install_cmd, shell=True, timeout=240).returncode == 0
-    except (subprocess.TimeoutExpired, OSError) as e:
-        logging.error("安装命令执行失败: %s", e)
-        out_ok = False
-    if not out_ok:
-        logging.error("安装 %s 失败，请检查网络或包名是否适配你的发行版", pkgs)
-    return out_ok
+        with open(path, "r", encoding="utf-8") as f:
+            val = int(f.read().strip())
+            if val > 0:
+                return float(val)
+    except Exception:
+        pass
+    if shutil.which("ethtool"):
+        rc, out, _ = run_cmd(["ethtool", iface])
+        if rc == 0 and out:
+            m = re.search(r"Speed:\s*(\d+)\s*Mb/s", out)
+            if m:
+                return float(m.group(1))
+    return None
 
 
-def get_sysctl(key):
-    out = run(f"sysctl -n {key}", check=False).strip()
-    return out if out else None
+def detect_tcp_stats():
+    estab = 0
+    timewait = 0
+    orphaned = 0
+    rc, out, _ = run_cmd(["ss", "-s"])
+    if rc == 0 and out:
+        m_estab = re.search(r"\bestab\s+(\d+)", out)
+        m_tw = re.search(r"\btimewait\s+(\d+)", out)
+        m_orph = re.search(r"\borphaned\s+(\d+)", out)
+        if m_estab:
+            estab = int(m_estab.group(1))
+        if m_tw:
+            timewait = int(m_tw.group(1))
+        if m_orph:
+            orphaned = int(m_orph.group(1))
+    return estab, timewait, orphaned
 
 
-def get_available_congestion_controls():
-    val = get_sysctl("net.ipv4.tcp_available_congestion_control")
-    return val.split() if val else []
+def read_last_known_speed():
+    try:
+        if os.path.exists(LAST_SPEED_FILE):
+            with open(LAST_SPEED_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                val = float(data.get("speed_mbit", 0))
+                if val > 0:
+                    return val, data.get("source", "历史记录")
+    except Exception:
+        pass
+    return None, None
 
 
-def get_current_congestion_control():
-    return get_sysctl("net.ipv4.tcp_congestion_control")
+def write_last_known_speed(speed_mbit, source="实测"):
+    try:
+        ensure_dirs()
+        with open(LAST_SPEED_FILE, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "speed_mbit": round(float(speed_mbit), 1),
+                    "source": source,
+                    "updated_at": int(time.time()),
+                },
+                f,
+                ensure_ascii=False,
+                indent=2,
+            )
+    except Exception:
+        pass
 
 
-def get_default_qdisc():
-    return get_sysctl("net.core.default_qdisc")
-
-
-def get_kernel_version():
-    return run("uname -r", check=False).strip()
-
-
-def backup_sysctl():
-    os.makedirs(SYSCTL_BACKUP_DIR, exist_ok=True)
-    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
-    backup_path = os.path.join(SYSCTL_BACKUP_DIR, f"sysctl-before-bbr-{ts}.txt")
-    with open(backup_path, "w") as f:
-        f.write(run("sysctl -a 2>/dev/null", check=False))
-    logging.info("已备份当前 sysctl 全量输出到 %s", backup_path)
-    return backup_path
-
-
-def get_unbound_status():
-    if not shutil.which("unbound"):
-        return "未安装"
-    active = run("systemctl is-active unbound 2>/dev/null", check=False).strip()
-    return active if active else "已安装但状态未知"
-
-
-def get_watch_status():
-    if not shutil.which("systemctl"):
-        return "无 systemd"
-    active = run("systemctl is-active auto-tune-watch.service 2>/dev/null", check=False).strip()
-    enabled = run("systemctl is-enabled auto-tune-watch.service 2>/dev/null", check=False).strip()
-    return f"{active or 'inactive'} (开机自启: {enabled or 'unknown'})"
-
-
-def do_enable_watch(apply=True):
-    require_root()
-    if not shutil.which("systemctl"):
-        logging.error("未检测到 systemctl，无法注册每 10 秒守护服务")
+def ensure_speedtest_cli(no_install=False):
+    if shutil.which("speedtest"):
+        return True
+    if no_install:
+        logging.warning("已指定 --no-install-ookla，跳过自动安装 speedtest CLI")
         return False
 
-    watch_body = """#!/usr/bin/env bash
-set -u
+    logging.info("未检测到 Ookla speedtest CLI，尝试自动安装 ...")
+    if shutil.which("apt-get"):
+        run_cmd(["apt-get", "update"], timeout=60)
+        rc_inst, _, err_inst = run_cmd(["apt-get", "install", "-y", "speedtest"], timeout=120)
+        if rc_inst == 0 and shutil.which("speedtest"):
+            return True
+        logging.warning("apt 直接安装未成功（%s），尝试 Ookla 官方仓库脚本安装 ...", err_inst)
+        cmd = (
+            "curl -s https://packagecloud.io/install/repositories/ookla/speedtest-cli/script.deb.sh | bash "
+            "&& apt-get install -y speedtest"
+        )
+        run_cmd(["bash", "-c", cmd], timeout=180)
+        return bool(shutil.which("speedtest"))
 
-EXTRA_CONF="/etc/sysctl.d/98-auto-tune-extra.conf"
-BBR_CONF="/etc/sysctl.d/99-auto-tune.conf"
+    logging.warning("当前系统不支持自动安装 speedtest CLI")
+    return False
 
-while true; do
-  if [ -f "$EXTRA_CONF" ]; then
-    expected=$(awk -F'=' '/^net\\.ipv4\\.tcp_max_orphans/ {gsub(/[[:space:]]/, "", $2); print $2; exit}' "$EXTRA_CONF" 2>/dev/null)
-    if [ -n "${expected:-}" ]; then
-      cur=$(sysctl -n net.ipv4.tcp_max_orphans 2>/dev/null || echo 0)
-      if [ "$cur" != "$expected" ]; then
-        sysctl -p "$EXTRA_CONF" >/dev/null 2>&1 || true
-      fi
-    fi
-  fi
-  if [ -f "$BBR_CONF" ]; then
-    cur_cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)
-    if [ "$cur_cc" != "bbr" ]; then
-      sysctl -p "$BBR_CONF" >/dev/null 2>&1 || true
-    fi
-  fi
-  sleep 10
-done
-"""
 
-    unit_body = f"""[Unit]
-Description=Auto Tune Sysctl Watchdog Every 10s
+def detect_link_speed_via_speedtest(server_id=None, no_install=False):
+    if not ensure_speedtest_cli(no_install=no_install):
+        return None
+    cmd = ["speedtest", "--accept-license", "--accept-gdpr", "-f", "json"]
+    if server_id:
+        cmd += ["-s", str(server_id)]
+    rc, out, err = run_cmd(cmd, timeout=90)
+    if rc != 0 or not out:
+        logging.warning("Ookla 测速失败: %s", err or "无输出")
+        return None
+    try:
+        data = json.loads(out)
+        up_bps = data.get("upload", {}).get("bandwidth", 0)
+        down_bps = data.get("download", {}).get("bandwidth", 0)
+        up_mbit = round((up_bps * 8) / 1_000_000, 1)
+        down_mbit = round((down_bps * 8) / 1_000_000, 1)
+        server_name = (data.get("server") or {}).get("name") or "Ookla"
+        best = max(up_mbit, down_mbit)
+        if best > 0:
+            return {
+                "speed_mbit": best,
+                "up_mbit": up_mbit,
+                "down_mbit": down_mbit,
+                "server_name": server_name,
+            }
+    except Exception as e:
+        logging.warning("解析测速结果失败: %s", e)
+    return None
+
+
+def backup_sysctl(tag="manual"):
+    ensure_dirs()
+    ts = time.strftime("%Y%m%d-%H%M%S")
+    path = os.path.join(BACKUP_DIR, f"sysctl-{tag}-{ts}.txt")
+    rc, out, _ = run_cmd(["sysctl", "-a"])
+    if rc == 0 and out:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(out + "\n")
+        logging.info("已备份当前 sysctl 全量输出到 %s", path)
+
+
+def do_enable_bbr(apply=True):
+    run_cmd(["modprobe", "tcp_bbr"])
+    _, avail, _ = run_cmd(["sysctl", "-n", "net.ipv4.tcp_available_congestion_control"])
+    _, qdisc_list, _ = run_cmd(["sysctl", "-n", "net.core.default_qdisc"])
+    qdisc = "fq" if "fq" in (qdisc_list or "") else "fq_codel"
+    algo = "bbr" if "bbr" in (avail or "").split() else "cubic"
+
+    if algo != "bbr":
+        logging.warning("当前内核不支持或未加载 bbr（可用算法: %s），拥塞控制保持为 %s", avail, algo)
+
+    content = (
+        "# Generated by auto-tune.py (BBR & qdisc)\n"
+        f"net.core.default_qdisc = {qdisc}\n"
+        f"net.ipv4.tcp_congestion_control = {algo}\n"
+    )
+    if apply:
+        ensure_dirs()
+        with open(SYSCTL_BBR_FILE, "w", encoding="utf-8") as f:
+            f.write(content)
+        run_cmd(["sysctl", "-p", SYSCTL_BBR_FILE])
+    return algo, qdisc
+
+
+def compute_dynamic_targets(base_mbit, iface_mbit, total_mb, avail_mb, load_ratio, estab, timewait, orphaned):
+    # 1. 链路能力上限（取基准带宽与网卡物理/自报上限的较小者）
+    caps = [float(base_mbit)]
+    if iface_mbit and iface_mbit > 0:
+        caps.append(float(iface_mbit))
+    link_cap = max(10.0, min(caps))
+
+    # 2. 综合负载与可用内存计算健康系数（0.35 ~ 1.25）
+    health_factor = 1.0
+    if load_ratio > 1.8:
+        health_factor -= 0.40
+    elif load_ratio > 1.2:
+        health_factor -= 0.25
+    elif load_ratio > 0.8:
+        health_factor -= 0.10
+    elif load_ratio < 0.25:
+        health_factor += 0.15
+
+    avail_ratio = avail_mb / max(1, total_mb)
+    if avail_ratio < 0.10:
+        health_factor -= 0.35
+    elif avail_ratio < 0.20:
+        health_factor -= 0.20
+    elif avail_ratio < 0.35:
+        health_factor -= 0.10
+    elif avail_ratio > 0.70 and load_ratio < 0.5:
+        health_factor += 0.10
+
+    health_factor = max(0.35, min(1.25, health_factor))
+
+    # 3. 动态计算的当前线路保证带宽上限（Mbps）
+    guaranteed_mbit = max(10.0, round(link_cap * health_factor, 1))
+
+    # 4. 按内存总量设定 conntrack 与 orphan 上限天花板
+    mem_gb = max(0.5, total_mb / 1024.0)
+    max_conntrack_cap = int(min(1048576, max(65536, mem_gb * 32768)))
+    max_orphan_cap = int(min(131072, max(16384, mem_gb * 16384)))
+
+    # 5. 按当前连接压力与健康系数动态计算并发上限
+    active_pressure = estab + timewait + orphaned * 4
+    nf_conntrack_max = max(32768, min(max_conntrack_cap, int((32768 + active_pressure * 16) * health_factor)))
+    somaxconn = max(2048, min(65535, int((4096 + estab * 8 + orphaned * 16) * health_factor)))
+    tcp_max_orphans = max(16384, min(max_orphan_cap, int((16384 + orphaned * 32 + estab * 4) * health_factor)))
+
+    # 6. 按 guaranteed_mbit 与可用内存动态计算 socket 缓冲上限
+    bw_buf_bytes = int((guaranteed_mbit / 8.0) * 1024 * 1024 * 0.5)
+    mem_buf_cap = int((avail_mb * 1024 * 1024) / 8)
+    rmem_wmem_max = max(4 * 1024 * 1024, min(67108864, bw_buf_bytes, mem_buf_cap))
+
+    return {
+        "timestamp": int(time.time()),
+        "base_mbit": round(float(base_mbit), 1),
+        "iface_mbit": round(float(iface_mbit), 1) if iface_mbit else None,
+        "link_cap_mbit": round(link_cap, 1),
+        "guaranteed_mbit": guaranteed_mbit,
+        "health_factor": round(health_factor, 2),
+        "load_ratio": round(load_ratio, 2),
+        "total_mb": total_mb,
+        "avail_mb": avail_mb,
+        "estab": estab,
+        "timewait": timewait,
+        "orphaned": orphaned,
+        "net.core.somaxconn": somaxconn,
+        "net.ipv4.tcp_max_orphans": tcp_max_orphans,
+        "net.netfilter.nf_conntrack_max": nf_conntrack_max,
+        "net.core.rmem_max": rmem_wmem_max,
+        "net.core.wmem_max": rmem_wmem_max,
+    }
+
+
+def apply_base_sysctl(apply=True):
+    base_conf = (
+        "# Generated by auto-tune.py (Base TCP & Network Tuning)\n"
+        "net.ipv4.ip_forward = 1\n"
+        "net.ipv4.tcp_syncookies = 1\n"
+        "net.ipv4.tcp_tw_reuse = 1\n"
+        "net.ipv4.tcp_fin_timeout = 15\n"
+        "net.ipv4.tcp_keepalive_time = 600\n"
+        "net.ipv4.tcp_keepalive_intvl = 30\n"
+        "net.ipv4.tcp_keepalive_probes = 3\n"
+        "net.ipv4.tcp_mtu_probing = 1\n"
+        "net.core.netdev_max_backlog = 16384\n"
+    )
+    if apply:
+        ensure_dirs()
+        with open(SYSCTL_MAIN_FILE, "w", encoding="utf-8") as f:
+            f.write(base_conf)
+        run_cmd(["sysctl", "-p", SYSCTL_MAIN_FILE])
+
+
+def apply_dynamic_sysctl(targets, apply=True):
+    keys = [
+        "net.core.somaxconn",
+        "net.ipv4.tcp_max_orphans",
+        "net.netfilter.nf_conntrack_max",
+        "net.core.rmem_max",
+        "net.core.wmem_max",
+    ]
+    lines = ["# Generated dynamically by auto-tune.py", ""]
+    changed = {}
+    for k in keys:
+        desired = str(targets[k])
+        lines.append(f"{k} = {desired}")
+        rc, cur, _ = run_cmd(["sysctl", "-n", k])
+        cur_val = cur.strip() if rc == 0 else "N/A"
+        if cur_val != desired:
+            changed[k] = (cur_val, desired)
+
+    if changed and apply:
+        ensure_dirs()
+        with open(SYSCTL_DYN_FILE, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        for k, (old_v, new_v) in changed.items():
+            rc_w, _, err_w = run_cmd(["sysctl", "-w", f"{k}={new_v}"])
+            if rc_w == 0:
+                logging.info("动态调整 %s: %s -> %s", k, old_v, new_v)
+            else:
+                logging.warning("调整 %s 失败 (%s): %s", k, new_v, err_w)
+    return changed
+
+
+def save_state(targets, source_label):
+    try:
+        payload = dict(targets)
+        payload["source"] = source_label
+        with open(STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+def resolve_bandwidth(args, iface, do_speedtest=False):
+    if args.link_mbit and args.link_mbit > 0:
+        return float(args.link_mbit), "手动指定(--link-mbit)"
+
+    if do_speedtest and not args.no_speedtest:
+        res = detect_link_speed_via_speedtest(server_id=args.server_id, no_install=args.no_install_ookla)
+        if res and res.get("speed_mbit"):
+            spd = float(res["speed_mbit"])
+            src = f"实测({res['server_name']} up={res['up_mbit']}M/down={res['down_mbit']}M)"
+            write_last_known_speed(spd, source=src)
+            return spd, src
+        if args.strict_speedtest:
+            raise RuntimeError("已开启 --strict-speedtest 且测速失败，中止执行")
+        logging.warning("测速未完成，自动降级继续")
+
+    last_spd, last_src = read_last_known_speed()
+    if last_spd:
+        return last_spd, f"降级:历史记录({last_src})"
+
+    iface_spd = detect_link_speed_mbit(iface)
+    if iface_spd:
+        return iface_spd, f"降级:网卡自报({iface})"
+
+    fallback = float(args.base_mbit) if args.base_mbit and args.base_mbit > 0 else 100.0
+    return fallback, "降级:默认基准"
+
+
+def run_dynamic_cycle(args, do_speedtest=False):
+    total_mb, avail_mb = read_mem_mb()
+    load_ratio, cores, load1 = read_load_per_core()
+    iface = args.iface or detect_default_iface()
+    iface_mbit = detect_link_speed_mbit(iface)
+    estab, timewait, orphaned = detect_tcp_stats()
+
+    base_mbit, source_label = resolve_bandwidth(args, iface=iface, do_speedtest=do_speedtest)
+    targets = compute_dynamic_targets(
+        base_mbit=base_mbit,
+        iface_mbit=iface_mbit,
+        total_mb=total_mb,
+        avail_mb=avail_mb,
+        load_ratio=load_ratio,
+        estab=estab,
+        timewait=timewait,
+        orphaned=orphaned,
+    )
+    changed = apply_dynamic_sysctl(targets, apply=not args.dry_run)
+    save_state(targets, source_label)
+
+    logging.info(
+        "动态上限 -> 保证带宽: %.1f Mbps (基准 %.1f / %s, 系数 %.2f) | 并发上限 somaxconn=%d, conntrack=%d, orphans=%d (estab=%d, tw=%d, orph=%d, load1=%.2f/%.2f核, 可用内存=%dMB) | 变更=%d",
+        targets["guaranteed_mbit"],
+        targets["base_mbit"],
+        source_label,
+        targets["health_factor"],
+        targets["net.core.somaxconn"],
+        targets["net.netfilter.nf_conntrack_max"],
+        targets["net.ipv4.tcp_max_orphans"],
+        estab,
+        timewait,
+        orphaned,
+        load1,
+        load_ratio,
+        avail_mb,
+        len(changed),
+    )
+    return targets
+
+
+def do_setup_dns_cache(apply=True, allow_cidrs=None, disable_systemd_resolved=True):
+    if not apply:
+        return
+    if not shutil.which("dnsmasq"):
+        if shutil.which("apt-get"):
+            run_cmd(["apt-get", "update"], timeout=60)
+            run_cmd(["apt-get", "install", "-y", "dnsmasq"], timeout=120)
+    if not shutil.which("dnsmasq"):
+        logging.warning("dnsmasq 未安装，跳过本地 DNS 缓存配置")
+        return
+
+    if disable_systemd_resolved:
+        run_cmd(["systemctl", "disable", "--now", "systemd-resolved"])
+        with open("/etc/resolv.conf", "w", encoding="utf-8") as f:
+            f.write("nameserver 1.1.1.1\nnameserver 8.8.8.8\n")
+
+    listen_lines = ["port=53", "bind-dynamic", "cache-size=4096", "no-resolv", "server=1.1.1.1", "server=8.8.8.8"]
+    for cidr in (allow_cidrs or []):
+        listen_lines.append(f"listen-address={cidr}")
+    ensure_dirs()
+    with open(DNSMASQ_CONF, "w", encoding="utf-8") as f:
+        f.write("\n".join(listen_lines) + "\n")
+    run_cmd(["systemctl", "enable", "--now", "dnsmasq"])
+    run_cmd(["systemctl", "restart", "dnsmasq"])
+    logging.info("已配置并启动本地 dnsmasq 缓存服务")
+
+
+def install_self():
+    ensure_dirs()
+    src = os.path.abspath(__file__)
+    dst = os.path.abspath(TARGET_SCRIPT)
+    if src != dst:
+        shutil.copyfile(src, dst)
+    os.chmod(dst, 0o755)
+
+
+def do_enable_watch(args, apply=True):
+    if not apply:
+        return
+    install_self()
+    cmd_parts = [
+        "/usr/bin/python3",
+        TARGET_SCRIPT,
+        "watch",
+        "--interval",
+        str(max(2, args.interval)),
+        "--base-mbit",
+        str(args.base_mbit),
+    ]
+    if args.iface:
+        cmd_parts += ["--iface", args.iface]
+    if args.server_id:
+        cmd_parts += ["--server-id", str(args.server_id)]
+    if args.speedtest_on_start:
+        cmd_parts.append("--speedtest-on-start")
+    if args.speedtest_every > 0:
+        cmd_parts += ["--speedtest-every", str(args.speedtest_every)]
+    if args.no_speedtest:
+        cmd_parts.append("--no-speedtest")
+    if args.no_install_ookla:
+        cmd_parts.append("--no-install-ookla")
+    if args.strict_speedtest:
+        cmd_parts.append("--strict-speedtest")
+
+    unit = f"""[Unit]
+Description=Auto-Tune Dynamic Bandwidth & Concurrency Watchdog
 After=network.target
 
 [Service]
 Type=simple
-ExecStart={WATCH_SCRIPT}
+ExecStart={" ".join(cmd_parts)}
 Restart=always
 RestartSec=3
 
 [Install]
 WantedBy=multi-user.target
 """
-
-    if not apply:
-        logging.info("[dry-run] 将创建 %s 与 %s（每 10 秒自动校准）", WATCH_SCRIPT, WATCH_SERVICE)
-        return False
-
-    os.makedirs(os.path.dirname(WATCH_SCRIPT), exist_ok=True)
-    with open(WATCH_SCRIPT, "w") as f:
-        f.write(watch_body)
-    os.chmod(WATCH_SCRIPT, 0o755)
-
-    with open(WATCH_SERVICE, "w") as f:
-        f.write(unit_body)
-
-    run("systemctl daemon-reload", check=False)
-    run("systemctl enable --now auto-tune-watch.service", check=False)
-    logging.info("已启用并启动每 10 秒自动检查/校准服务: auto-tune-watch.service")
-    return True
+    with open(SERVICE_FILE, "w", encoding="utf-8") as f:
+        f.write(unit)
+    run_cmd(["systemctl", "daemon-reload"])
+    run_cmd(["systemctl", "enable", "--now", "auto-tune-watch.service"])
+    logging.info("已启用并启动守护服务 auto-tune-watch.service")
 
 
 def do_disable_watch():
     require_root()
-    run("systemctl disable --now auto-tune-watch.service 2>/dev/null || true", check=False)
-    run("systemctl daemon-reload 2>/dev/null || true", check=False)
+    run_cmd(["systemctl", "disable", "--now", "auto-tune-watch.service"])
     logging.info("已停止并禁用 auto-tune-watch.service")
 
 
-def cmd_watch(args):
-    if args.action == "enable":
-        do_enable_watch(apply=True)
-    elif args.action == "disable":
-        do_disable_watch()
+def do_check():
+    if os.path.exists(STATE_FILE):
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            print("=== 最近动态调优状态 ===")
+            print(json.dumps(json.load(f), ensure_ascii=False, indent=2))
     else:
-        print(f"10s 自动守护状态: {get_watch_status()}")
+        print("尚无动态状态记录，建议先执行 once 或 auto")
 
-
-def cmd_check(args):
-    print("=" * 70)
-    print("只读检查，不会修改任何配置")
-    print("=" * 70)
-    print(f"内核版本            : {get_kernel_version()}")
-    print(f"当前拥塞控制算法    : {get_current_congestion_control()}")
-    print(f"可用拥塞控制算法    : {', '.join(get_available_congestion_controls()) or '(读取失败)'}")
-    print(f"当前默认 qdisc      : {get_default_qdisc()}")
-    bbr_available = "bbr" in get_available_congestion_controls()
-    bbr_active = get_current_congestion_control() == "bbr"
-    print(f"BBR 是否可用        : {'是' if bbr_available else '否（内核可能未编译 BBR 模块）'}")
-    print(f"BBR 是否已启用      : {'是' if bbr_active else '否'}")
-    print(f"Ookla speedtest CLI : {'已安装 (' + get_ookla_binary() + ')' if get_ookla_binary() else '未安装'}")
-    print(f"unbound (本地DNS)   : {get_unbound_status()}")
-    print(f"10s 自动守护服务    : {get_watch_status()}")
-    try:
-        with open(RESOLV_CONF) as f:
-            resolv_head = f.readline().strip()
-        print(f"/etc/resolv.conf    : {resolv_head}{' ...' if resolv_head else ''}")
-    except OSError:
-        pass
-    print()
-    print("关键 sysctl 值：")
-    for key in [
-        "net.ipv4.tcp_rmem", "net.ipv4.tcp_wmem",
-        "net.core.rmem_max", "net.core.wmem_max",
-        "net.ipv4.tcp_fastopen", "net.ipv4.tcp_mtu_probing",
-        "net.ipv4.tcp_max_orphans", "net.ipv4.tcp_fin_timeout",
-        "net.ipv4.tcp_tw_reuse", "net.ipv4.tcp_syncookies",
-        "net.core.somaxconn", "net.netfilter.nf_conntrack_max",
+    rc, active, _ = run_cmd(["systemctl", "is-active", "auto-tune-watch.service"])
+    print(f"守护服务状态: {active or 'inactive'} (rc={rc})")
+    for k in [
+        "net.ipv4.tcp_congestion_control",
+        "net.core.default_qdisc",
+        "net.core.somaxconn",
+        "net.ipv4.tcp_max_orphans",
+        "net.netfilter.nf_conntrack_max",
+        "net.core.rmem_max",
+        "net.core.wmem_max",
     ]:
-        print(f"  {key} = {get_sysctl(key)}")
-
-
-def do_enable_bbr(apply):
-    available = get_available_congestion_controls()
-    if "bbr" not in available:
-        logging.error(
-            "当前内核不支持 BBR（可用算法: %s）。BBR 需要内核 >= 4.9，"
-            "低版本内核无法通过 sysctl 开启，需要更换内核，脚本不会帮你换内核。",
-            ", ".join(available) or "未知",
-        )
-        return False
-
-    current_cc = get_current_congestion_control()
-    current_qdisc = get_default_qdisc()
-    logging.info("当前: congestion_control=%s, default_qdisc=%s", current_cc, current_qdisc)
-
-    if current_cc == "bbr" and current_qdisc == "fq":
-        logging.info("BBR + fq 已经是当前配置，无需修改")
-        return True
-
-    plan = [
-        "net.core.default_qdisc = fq",
-        "net.ipv4.tcp_congestion_control = bbr",
-    ]
-    logging.info("计划写入 %s：\n  %s", SYSCTL_TUNE_FILE, "\n  ".join(plan))
-
-    if not apply:
-        logging.info("[dry-run] 未加 --apply，不会真正写入。确认无误后加 --apply 执行。")
-        return False
-
-    backup_sysctl()
-    with open(SYSCTL_TUNE_FILE, "w") as f:
-        f.write("# 由 auto-tune.py enable-bbr 写入\n")
-        f.write("\n".join(plan) + "\n")
-    run("sysctl --system")
-
-    new_cc = get_current_congestion_control()
-    new_qdisc = get_default_qdisc()
-    if new_cc == "bbr" and new_qdisc == "fq":
-        logging.info("BBR + fq 已生效：congestion_control=%s, default_qdisc=%s", new_cc, new_qdisc)
-        return True
-    else:
-        logging.warning(
-            "写入后校验未完全匹配（congestion_control=%s, default_qdisc=%s），"
-            "请手动检查 %s 和 sysctl --system 输出", new_cc, new_qdisc, SYSCTL_TUNE_FILE
-        )
-        return False
-
-
-def cmd_enable_bbr(args):
-    require_root()
-    do_enable_bbr(args.apply)
-
-
-def compute_buffer_bytes(speed_mbit):
-    if speed_mbit is None or speed_mbit < 100:
-        return 16 * 1024 * 1024
-    if speed_mbit < 500:
-        return 32 * 1024 * 1024
-    return 64 * 1024 * 1024
-
-
-def compute_conntrack_max(established):
-    if established is None:
-        return 262144
-    if established >= 1000:
-        return 1048576
-    if established >= 200:
-        return 524288
-    return 262144
-
-
-def compute_max_orphans(mem_mb=None, custom_max_orphans=None):
-    if custom_max_orphans is not None and custom_max_orphans > 0:
-        return int(custom_max_orphans)
-    if mem_mb is None:
-        mem_mb = detect_mem_mb()
-    if mem_mb is None or mem_mb <= 0:
-        return 65536
-    target = mem_mb * 128
-    return max(16384, min(131072, target))
-
-
-def do_tune_sysctl(apply, speed_mbit=None, established=None, max_orphans=None):
-    buffer_bytes = compute_buffer_bytes(speed_mbit)
-    conntrack_max = compute_conntrack_max(established)
-    orphans_limit = compute_max_orphans(mem_mb=detect_mem_mb(), custom_max_orphans=max_orphans)
-
-    lines = [
-        f"net.core.rmem_max = {buffer_bytes}",
-        f"net.core.wmem_max = {buffer_bytes}",
-        f"net.ipv4.tcp_rmem = 4096 87380 {buffer_bytes}",
-        f"net.ipv4.tcp_wmem = 4096 87380 {buffer_bytes}",
-        "net.ipv4.tcp_fastopen = 3",
-        "net.ipv4.tcp_mtu_probing = 1",
-        "net.ipv4.tcp_tw_reuse = 1",
-        "net.ipv4.tcp_fin_timeout = 15",
-        "net.ipv4.tcp_keepalive_time = 300",
-        f"net.ipv4.tcp_max_orphans = {orphans_limit}",
-        "net.ipv4.ip_local_port_range = 1024 65535",
-        "net.core.somaxconn = 65535",
-        f"net.netfilter.nf_conntrack_max = {conntrack_max}",
-    ]
-
-    logging.info(
-        "计划写入 %s（buffer=%s字节 conntrack_max=%s max_orphans=%s，依据：speed=%smbit established=%s）：\n  %s",
-        SYSCTL_EXTRA_FILE, buffer_bytes, conntrack_max, orphans_limit, speed_mbit, established,
-        "\n  ".join(lines),
-    )
-
-    if not apply:
-        logging.info("[dry-run] 未加 --apply，不会真正写入。确认无误后加 --apply 执行。")
-        return False
-
-    backup_sysctl()
-
-    run("modprobe nf_conntrack", check=False)
-    try:
-        with open(MODULES_LOAD_FILE, "w") as f:
-            f.write("nf_conntrack\n")
-    except OSError as e:
-        logging.warning("写 %s 失败: %s（不影响本次生效，只影响重启后是否自动加载模块）", MODULES_LOAD_FILE, e)
-
-    with open(SYSCTL_EXTRA_FILE, "w") as f:
-        f.write("# 由 auto-tune.py tune-sysctl 写入\n")
-        f.write("\n".join(lines) + "\n")
-    run("sysctl --system")
-
-    logging.info("已写入并生效 %s", SYSCTL_EXTRA_FILE)
-    return True
-
-
-def cmd_tune_sysctl(args):
-    require_root()
-    speed_mbit = args.speed_mbit
-    if speed_mbit is None:
-        speed_mbit = read_last_known_speed()
-        if speed_mbit:
-            logging.info("未指定 --speed-mbit，使用历史记录里的 %smbit", speed_mbit)
-        else:
-            logging.info("未指定 --speed-mbit，也没有历史记录，按 <100mbit 档位处理（更保守的 buffer）")
-    established = detect_established_connections()
-    logging.info("探测到并发连接数: %s", established)
-    do_tune_sysctl(args.apply, speed_mbit=speed_mbit, established=established, max_orphans=args.max_orphans)
-
-
-def detect_default_iface():
-    out = run("ip route get 1.1.1.1 2>/dev/null", check=False)
-    m = re.search(r"\bdev\s+(\S+)", out)
-    return m.group(1) if m else None
-
-
-def detect_link_speed_mbit(iface):
-    out = run(f"ethtool {iface} 2>/dev/null", check=False)
-    m = re.search(r"Speed:\s*(\d+)\s*Mb/s", out)
-    if m:
-        return int(m.group(1))
-    speed_path = f"/sys/class/net/{iface}/speed"
-    if os.path.exists(speed_path):
-        try:
-            with open(speed_path) as f:
-                val = int(f.read().strip())
-            if val > 0:
-                return val
-        except (ValueError, OSError):
-            pass
-    return None
-
-
-def get_ookla_binary():
-    return shutil.which("speedtest")
-
-
-def _do_install_ookla():
-    if get_ookla_binary():
-        logging.info("检测到已安装 Ookla speedtest CLI，跳过安装")
-        return True
-
-    if shutil.which("apt-get"):
-        logging.info("检测到 apt，按 Ookla 官方仓库脚本安装 speedtest CLI ...")
-        run("curl -s https://packagecloud.io/install/repositories/ookla/speedtest-cli/script.deb.sh | bash", check=False, timeout=60)
-        run("apt-get install -y speedtest", check=False, timeout=60)
-    elif shutil.which("yum") or shutil.which("dnf"):
-        logging.info("检测到 yum/dnf，按 Ookla 官方仓库脚本安装 speedtest CLI ...")
-        run("curl -s https://packagecloud.io/install/repositories/ookla/speedtest-cli/script.rpm.sh | bash", check=False, timeout=60)
-        pkg_mgr = "dnf" if shutil.which("dnf") else "yum"
-        run(f"{pkg_mgr} install -y speedtest", check=False, timeout=60)
-    else:
-        logging.error("未识别到 apt/yum/dnf，无法自动安装，请参考 https://www.speedtest.net/apps/cli 手动安装")
-        return False
-
-    if get_ookla_binary():
-        logging.info("Ookla speedtest CLI 安装成功: %s", get_ookla_binary())
-        return True
-    logging.error("安装后仍未检测到 speedtest 可执行文件，请手动检查安装日志或网络访问")
-    return False
-
-
-def ensure_ookla_installed():
-    if get_ookla_binary():
-        return True
-    if os.geteuid() != 0:
-        logging.warning("未安装 Ookla speedtest CLI，且当前非 root，无法自动安装。请用 sudo 重跑，或手动安装: https://www.speedtest.net/apps/cli")
-        return False
-    logging.info("未检测到 Ookla speedtest CLI，自动安装中 ...")
-    return _do_install_ookla()
-
-
-def list_ookla_servers():
-    binary = get_ookla_binary()
-    if not binary:
-        logging.error("未安装 Ookla speedtest CLI，无法列出服务器")
-        return []
-    out = run(f"{binary} --servers --accept-license --accept-gdpr -f json 2>/dev/null", check=False, timeout=20)
-    try:
-        data = json.loads(out)
-        return data.get("servers", [])
-    except (json.JSONDecodeError, AttributeError):
-        return run(f"{binary} --servers --accept-license --accept-gdpr 2>/dev/null", check=False, timeout=20)
-
-
-def run_ookla_speedtest(server_id=None, timeout=120):
-    binary = get_ookla_binary()
-    if not binary:
-        logging.error("找不到 speedtest 可执行文件")
-        return None
-
-    logging.info("测速程序: %s", binary)
-    try:
-        help_proc = subprocess.run([binary, "--help"], capture_output=True, text=True, timeout=10)
-        help_text = (help_proc.stdout or "") + (help_proc.stderr or "")
-    except Exception:
-        help_text = ""
-    is_python_cli = "--json" in help_text and "--format" not in help_text
-    if is_python_cli:
-        server_args = ["--server", str(server_id)] if server_id else []
-        attempts = [server_args + ["--json"]]
-    else:
-        server_args = [f"--server-id={server_id}"] if server_id else []
-        base_args = ["--accept-license", "--accept-gdpr"]
-        attempts = [
-            base_args + server_args + ["--format=json"],
-            base_args + server_args + ["-f", "json"],
-        ]
-
-    data = None
-    for idx, args in enumerate(attempts, 1):
-        cmd = [binary] + args
-        logging.info("开始 Ookla 实测（第 %s 次尝试，最长 %ss）...", idx, timeout)
-        try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-        except subprocess.TimeoutExpired:
-            logging.warning("Ookla 测速超时（%ss）", timeout)
-            continue
-        except OSError as e:
-            logging.error("无法启动测速程序 %s: %s", binary, e)
-            return None
-
-        stdout = (proc.stdout or "").strip()
-        stderr = (proc.stderr or "").strip()
-        if proc.returncode != 0:
-            logging.warning("Ookla 退出码=%s，错误信息: %s", proc.returncode, (stderr or stdout or "(无输出)")[:500])
-        if stdout:
-            try:
-                data = json.loads(stdout)
-                break
-            except json.JSONDecodeError:
-                pass
-        logging.warning("本次未得到 JSON 结果；stdout=%r stderr=%r", stdout[:250], stderr[:350])
-
-    def bandwidth_to_mbit(bw):
-        if bw is None:
-            return None
-        try:
-            return float(bw) * 8 / 1_000_000
-        except (TypeError, ValueError):
-            return None
-
-    if isinstance(data, dict):
-        down = data.get("download") or {}
-        up = data.get("upload") or {}
-        ping = data.get("ping") or {}
-        if isinstance(down, (int, float)) and isinstance(up, (int, float)):
-            down_mbit = float(down) / 1_000_000
-            up_mbit = float(up) / 1_000_000
-            server = data.get("server") or {}
-            return {
-                "down_mbit": down_mbit, "up_mbit": up_mbit,
-                "ping_ms": ping.get("latency") if isinstance(ping, dict) else ping,
-                "jitter_ms": None,
-                "server_name": server.get("sponsor") or server.get("name"),
-                "server_location": f"{server.get('name', '')} ({server.get('country', '')})".strip(),
-                "server_host": server.get("host"),
-                "isp": data.get("client", {}).get("isp") if isinstance(data.get("client"), dict) else None,
-                "result_url": data.get("share"),
-            }
-        server = data.get("server") or {}
-        result = data.get("result") or {}
-        down_mbit = bandwidth_to_mbit(down.get("bandwidth"))
-        up_mbit = bandwidth_to_mbit(up.get("bandwidth"))
-        if down_mbit or up_mbit:
-            return {
-                "down_mbit": down_mbit,
-                "up_mbit": up_mbit,
-                "ping_ms": ping.get("latency"),
-                "jitter_ms": ping.get("jitter"),
-                "server_name": server.get("name"),
-                "server_location": f"{server.get('location', '')} ({server.get('country', '')})".strip(),
-                "server_host": server.get("host"),
-                "isp": data.get("isp"),
-                "result_url": result.get("url"),
-            }
-
-    try:
-        proc = subprocess.run([binary] + server_args, capture_output=True, text=True, timeout=timeout)
-        output = (proc.stdout or "") + "\n" + (proc.stderr or "")
-        md = re.search(r"Download\s*:\s*([0-9.]+)\s*([KMG])?(?:bit/s|bps)", output, re.I)
-        mu = re.search(r"Upload\s*:\s*([0-9.]+)\s*([KMG])?(?:bit/s|bps)", output, re.I)
-        def text_mbit(m):
-            if not m:
-                return None
-            v = float(m.group(1))
-            unit = (m.group(2) or "M").upper()
-            return v / 1000 if unit == "K" else (v * 1000 if unit == "G" else v)
-        down_mbit, up_mbit = text_mbit(md), text_mbit(mu)
-        if down_mbit or up_mbit:
-            return {"down_mbit": down_mbit, "up_mbit": up_mbit, "ping_ms": None,
-                    "jitter_ms": None, "server_name": "文本测速结果", "server_location": "",
-                    "server_host": None, "isp": None, "result_url": None}
-    except (subprocess.TimeoutExpired, OSError) as e:
-        logging.error("文本格式测速失败: %s", e)
-    return None
-
-
-def detect_link_speed_via_speedtest(server_id=None, no_install=False):
-    if not no_install:
-        ensure_ookla_installed()
-    if not get_ookla_binary():
-        logging.warning("Ookla speedtest CLI 不可用，跳过实测这一步")
-        return None
-    r = run_ookla_speedtest(server_id=server_id)
-    if r and (r.get("down_mbit") or r.get("up_mbit")):
-        return r
-    logging.warning("Ookla CLI 测速未取得有效结果")
-    return None
-
-
-def print_speedtest_result(r):
-    if not r:
-        print("测速失败：下载/上传均未测出结果")
-        return
-    print("=" * 70)
-    print("测速结果")
-    print("=" * 70)
-    if r.get("server_name"):
-        loc = f"  @ {r['server_location']}" if r.get("server_location") else ""
-        print(f"测速节点  : {r['server_name']}{loc}")
-    if r.get("isp"):
-        print(f"识别 ISP  : {r['isp']}")
-    if r.get("ping_ms") is not None:
-        jitter = f"  抖动 {r['jitter_ms']:.1f}ms" if r.get("jitter_ms") is not None else ""
-        print(f"延迟(ping): {r['ping_ms']:.1f}ms{jitter}")
-    print(f"下载速度  : {r['down_mbit']:.1f} Mbit/s" if r.get("down_mbit") else "下载速度  : 测速失败")
-    print(f"上传速度  : {r['up_mbit']:.1f} Mbit/s" if r.get("up_mbit") else "上传速度  : 测速失败")
-    if r.get("result_url"):
-        print(f"结果链接  : {r['result_url']}")
-
-
-def cmd_speedtest(args):
-    if args.list_servers:
-        if not args.no_install_ookla:
-            ensure_ookla_installed()
-        servers = list_ookla_servers()
-        if isinstance(servers, list) and servers:
-            print("附近可用测速服务器：")
-            for s in servers[:15]:
-                print(f"  id={s.get('id')}\t{s.get('name')}\t{s.get('location')}, {s.get('country')}")
-        elif isinstance(servers, str) and servers.strip():
-            print(servers)
-        else:
-            print("未能列出服务器（可能未安装 Ookla CLI，或网络无法访问 speedtest.net）")
-        return
-
-    r = detect_link_speed_via_speedtest(server_id=args.server_id, no_install=args.no_install_ookla)
-    print_speedtest_result(r)
-
-
-def read_last_known_speed():
-    try:
-        with open(STATE_PATH) as f:
-            return float(f.read().strip())
-    except (OSError, ValueError):
-        return None
-
-
-def write_last_known_speed(mbit):
-    try:
-        os.makedirs(CONFIG_DIR, exist_ok=True)
-        with open(STATE_PATH, "w") as f:
-            f.write(f"{mbit}\n")
-    except OSError:
-        pass
-
-
-def detect_established_connections():
-    out = run("ss -tan state established 2>/dev/null | wc -l", check=False).strip()
-    try:
-        n = int(out)
-        return max(0, n - 1)
-    except ValueError:
-        return None
-
-
-def detect_cpu_count():
-    try:
-        n = os.cpu_count()
-        return n if n and n > 0 else 1
-    except Exception:
-        return 1
-
-
-def detect_mem_mb():
-    try:
-        with open("/proc/meminfo") as f:
-            for line in f:
-                if line.startswith("MemTotal:"):
-                    kb = int(line.split()[1])
-                    return kb // 1024
-    except (OSError, ValueError, IndexError):
-        pass
-    return None
-
-
-def compute_dns_cache_size_kb(mem_mb):
-    if mem_mb is None or mem_mb <= 2048:
-        return 20000
-    if mem_mb <= 8192:
-        return 50000
-    return 100000
-
-
-def build_unbound_conf(num_threads, cache_kb, allow_cidrs):
-    allow_cidrs = allow_cidrs or []
-    access_lines = ["    access-control: 127.0.0.0/8 allow", "    access-control: ::1/128 allow"]
-    for cidr in allow_cidrs:
-        access_lines.append(f"    access-control: {cidr} allow")
-
-    interfaces = ["    interface: 127.0.0.1"]
-    if allow_cidrs:
-        interfaces = ["    interface: 0.0.0.0", "    interface: ::0"]
-
-    return "server:\n" + \
-        "    verbosity: 1\n" + \
-        "\n".join(interfaces) + "\n" + \
-        "\n".join(access_lines) + "\n" + \
-        f"    num-threads: {num_threads}\n" + \
-        f"    msg-cache-size: {cache_kb}k\n" + \
-        f"    rrset-cache-size: {cache_kb}k\n" + \
-        "    cache-max-ttl: 86400\n" + \
-        "    cache-min-ttl: 3600\n" + \
-        "    prefetch: yes\n" + \
-        "    hide-identity: yes\n" + \
-        "    hide-version: yes\n" + \
-        "    use-caps-for-id: yes\n" + \
-        "    harden-glue: yes\n" + \
-        "    harden-dnssec-stripped: yes\n" + \
-        "    qname-minimisation: yes\n"
-
-
-def backup_file(path, backup_dir, label):
-    if not os.path.exists(path):
-        return None
-    os.makedirs(backup_dir, exist_ok=True)
-    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
-    backup_path = os.path.join(backup_dir, f"{label}-{ts}.bak")
-    if not os.path.islink(path):
-        shutil.copy2(path, backup_path)
-    else:
-        target = os.readlink(path)
-        with open(backup_path, "w") as f:
-            f.write(f"# 原 {path} 是指向 {target} 的符号链接\n")
-    logging.info("已备份 %s 到 %s", path, backup_path)
-    return backup_path
-
-
-def do_setup_dns_cache(apply, allow_cidrs, disable_systemd_resolved=True):
-    require_root()
-    allow_cidrs = allow_cidrs or []
-    cpu = detect_cpu_count()
-    mem_mb = detect_mem_mb()
-    cache_kb = compute_dns_cache_size_kb(mem_mb)
-
-    if allow_cidrs:
-        logging.warning(
-            "你指定了额外放行网段: %s —— unbound 将对这些网段开放递归解析。"
-            "务必确认这些网段是你信任的内网/私有网络，不要放行公网段（如 0.0.0.0/0）。",
-            ", ".join(allow_cidrs),
-        )
-    conf_content = build_unbound_conf(cpu, cache_kb, allow_cidrs)
-
-    logging.info(
-        "计划配置 unbound（CPU=%s核 内存=%sMB -> 缓存=%sk 线程=%s，监听范围=%s）：\n%s",
-        cpu, mem_mb, cache_kb, cpu,
-        "仅本机 127.0.0.1" if not allow_cidrs else "0.0.0.0 + 白名单网段",
-        conf_content,
-    )
-
-    if not apply:
-        logging.info("[dry-run] 未加 --apply，不会真正安装/写入。确认无误后加 --apply 执行。")
-        return False
-
-    if not shutil.which("unbound"):
-        logging.info("安装 unbound ...")
-        if not install_packages(["unbound", "dns-root-data"]):
-            logging.error("unbound 安装失败，终止")
-            return False
-    else:
-        logging.info("unbound 已安装，跳过安装步骤")
-
-    backup_file(UNBOUND_CONF, UNBOUND_BACKUP_DIR, "unbound.conf")
-    os.makedirs(os.path.dirname(UNBOUND_CONF), exist_ok=True)
-    with open(UNBOUND_CONF, "w") as f:
-        f.write(conf_content)
-
-    checkconf_out = run("unbound-checkconf", check=False)
-    if checkconf_out.strip():
-        logging.info("unbound-checkconf 输出: %s", checkconf_out.strip())
-    run("systemctl enable unbound", check=False)
-    restart_ok = subprocess.run("systemctl restart unbound", shell=True, timeout=20).returncode == 0
-    if not restart_ok:
-        logging.error("unbound 启动失败，请用 `journalctl -u unbound -e` 查看原因；未修改 /etc/resolv.conf")
-        return False
-    logging.info("unbound 已启动并设为开机自启")
-
-    if disable_systemd_resolved:
-        run("systemctl stop systemd-resolved", check=False)
-        run("systemctl disable systemd-resolved", check=False)
-
-    backup_file(RESOLV_CONF, RESOLV_BACKUP_DIR, "resolv.conf")
-    if os.path.islink(RESOLV_CONF):
-        target = os.readlink(RESOLV_CONF)
-        logging.info("/etc/resolv.conf 原本是指向 %s 的符号链接，先移除链接再写入静态文件", target)
-        os.unlink(RESOLV_CONF)
-    with open(RESOLV_CONF, "w") as f:
-        f.write("nameserver 127.0.0.1\n")
-    logging.info("已将 /etc/resolv.conf 指向本地 unbound（127.0.0.1）")
-    return True
-
-
-def cmd_dns_cache(args):
-    allow_cidrs = args.allow_cidr or []
-    do_setup_dns_cache(
-        apply=args.apply,
-        allow_cidrs=allow_cidrs,
-        disable_systemd_resolved=not args.no_disable_systemd_resolved,
-    )
-    if args.apply and not args.skip_latency_test:
-        test_dns_latency(args.test_host or DEFAULT_DNS_TEST_HOSTS)
-
-
-def test_dns_latency(hosts):
-    print("=" * 70)
-    print("DNS / 网络延迟测试")
-    print("=" * 70)
-    for host in hosts:
-        out = run(f"ping -c 3 {host} 2>/dev/null", check=False, timeout=10)
-        last_line = out.strip().splitlines()[-1] if out.strip() else "(无响应，可能超时或不可达)"
-        print(f"{host:20s} {last_line}")
-
-
-def install_self():
-    os.makedirs(INSTALL_DIR, exist_ok=True)
-    install_path = os.path.join(INSTALL_DIR, "auto-tune.py")
-    self_path = get_self_path()
-
-    if self_path and os.path.isfile(self_path) and self_path != install_path:
-        shutil.copy2(self_path, install_path)
-        os.chmod(install_path, 0o755)
-        logging.info("已复制自身到 %s", install_path)
-    elif self_path and self_path == install_path:
-        logging.info("已在目标安装路径运行，跳过复制")
-    else:
-        logging.info("通过管道方式运行，未落盘自身副本（不影响本次调优结果）")
-    return install_path
+        _, val, _ = run_cmd(["sysctl", "-n", k])
+        print(f"  {k} = {val}")
 
 
 def cmd_auto(args):
     require_root()
-    logging.info("===== 全自动调优模式：先测速、再调优、并默认同步开启 10s 守护 =====")
-
-    iface = args.iface or detect_default_iface()
-    if not iface:
-        logging.warning("自动探测网卡失败，跳过网卡自报速率探测，可用 --iface 指定或 --link-mbit 手动指定带宽")
-
-    established = detect_established_connections()
-    last_known = read_last_known_speed()
-    speed_mbit = None
-    trust_this_value = False
-    speedtest_detail = None
-
-    if args.link_mbit:
-        speed_mbit = args.link_mbit
-        trust_this_value = True
-        logging.info("使用手动指定的链路速率: %smbit", speed_mbit)
-    elif args.no_speedtest:
-        logging.info("已加 --no-speedtest，跳过实测，改用网卡自报/历史记录")
-    else:
-        logging.info("第一步：先测速再调优，用 Ookla CLI 实测真实带宽 ...")
-        r = detect_link_speed_via_speedtest(server_id=args.server_id, no_install=args.no_install_ookla)
-        speedtest_detail = r
-        up_mbit = r.get("up_mbit") if r else None
-        down_mbit = r.get("down_mbit") if r else None
-        if up_mbit:
-            speed_mbit = int(up_mbit)
-            src = r.get("server_name") or "未知节点"
-            logging.info("实测完成（节点: %s）: 上传≈%.1fmbit 下载≈%.1fmbit", src, up_mbit, down_mbit or 0)
-            trust_this_value = True
-        else:
-            logging.warning("实测未能完成")
-
-    allow_fallback = args.no_speedtest or args.allow_fallback_speed
-    if not speed_mbit and allow_fallback:
-        if iface:
-            eth_speed = detect_link_speed_mbit(iface)
-            if eth_speed:
-                speed_mbit = eth_speed
-                trust_this_value = True
-                logging.warning("使用网卡自报速率 %smbit（虚拟网卡可能虚报）", speed_mbit)
-        if not speed_mbit and last_known:
-            speed_mbit = int(last_known)
-            trust_this_value = True
-            logging.warning("沿用历史速率 %smbit", speed_mbit)
-        if not speed_mbit and args.allow_fallback_speed:
-            speed_mbit = 50
-            logging.warning("未拿到实测/网卡/历史速率，使用保守默认值 %smbit 继续调优", speed_mbit)
-
-    if not speed_mbit:
-        logging.error(
-            "真实测速失败：为避免使用虚假带宽参数，本次停止自动调优。"
-            "可传 --link-mbit <Mbps> 或 --allow-fallback-speed 兜底继续。"
-        )
-        return
-
-    if trust_this_value:
-        write_last_known_speed(speed_mbit)
-
-    logging.info("第二步：开始调优 —— 开 BBR + 调 sysctl（基于 %smbit）", speed_mbit)
-    do_enable_bbr(apply=True)
+    ensure_dirs()
+    logging.info("===== 全自动动态调优启动 =====")
+    backup_sysctl(tag="before-auto")
+    algo, qdisc = do_enable_bbr(apply=not args.dry_run)
+    logging.info("拥塞控制: %s | 队列调度: %s", algo, qdisc)
 
     if not args.no_sysctl_tune:
-        do_tune_sysctl(apply=True, speed_mbit=speed_mbit, established=established, max_orphans=args.max_orphans)
+        apply_base_sysctl(apply=not args.dry_run)
+
+    run_dynamic_cycle(args, do_speedtest=not args.no_speedtest)
 
     if args.with_dns_cache:
-        logging.info("已加 --with-dns-cache，继续配置本地 DNS 缓存")
         do_setup_dns_cache(
-            apply=True,
+            apply=not args.dry_run,
             allow_cidrs=args.allow_cidr or [],
             disable_systemd_resolved=not args.no_disable_systemd_resolved,
         )
 
-    watch_enabled = not args.no_watch
-    if watch_enabled:
-        logging.info("第三步：自动开启 10s 同步校准守护服务 ...")
-        do_enable_watch(apply=True)
+    if not args.no_watch and not args.dry_run:
+        do_enable_watch(args, apply=True)
 
-    install_self()
-
-    if args.link_mbit:
-        speed_source = "手动指定"
-    elif speedtest_detail and speedtest_detail.get("up_mbit"):
-        speed_source = "实测（%s）" % (speedtest_detail.get("server_name") or "Ookla")
-    elif trust_this_value:
-        speed_source = "网卡自报/历史记录"
-    else:
-        speed_source = "保守默认值"
-
-    print(f"""
-======================================================================
-全自动调优完成（先测速 -> BBR + sysctl{' + DNS缓存' if args.with_dns_cache else ''}{' + 10s自动守护' if watch_enabled else ''}）。
-
-带宽依据    : {speed_mbit}mbit（来源: {speed_source}，仅用于 TCP buffer 分档）
-10s 守护状态: {'已自动开启（每 10 秒检查并同步恢复参数）' if watch_enabled else '已跳过'}
-查看当前状态: python3 {os.path.join(INSTALL_DIR, "auto-tune.py")} check
-关闭自动守护: python3 {os.path.join(INSTALL_DIR, "auto-tune.py")} watch disable
-======================================================================
-""")
-
-
-def read_tty_line(prompt):
-    try:
-        with open("/dev/tty", "r") as tty:
-            sys.stdout.write(prompt)
-            sys.stdout.flush()
-            line = tty.readline()
-        return line.rstrip("\n")
-    except OSError:
-        return None
+    print(
+        f"\n全自动动态调优完成（拥塞控制: {algo}, 队列: {qdisc}, 周期: {args.interval}s）。\n"
+        f"查看状态: python3 {TARGET_SCRIPT} check\n"
+        f"关闭守护: python3 {TARGET_SCRIPT} watch disable\n"
+    )
 
 
 def run_menu():
-    require_root()
-    print("""
-======================================================================
-  auto-tune — VPS 网络调优（默认执行即自动开启 10s 同步守护）
-======================================================================
-  1) 全自动调优        测速 -> 开 BBR -> 调 sysctl -> 开启 10s 自动守护 [默认]
-  2) 只读检查          查看当前 BBR / sysctl / DNS / 10s守护 状态
-  3) 测速              安装/使用 Ookla CLI 测真实带宽
-  4) 本地 DNS 缓存     安装配置 unbound，仅监听本机，不对公网开放
-  5) 开启 10s 自动校准 单独启用每 10 秒自动检查与恢复守护
-  6) 关闭 10s 自动校准 停止并禁用 10s 自动校准守护
-  0) 退出
-======================================================================""")
-    raw = read_tty_line("请输入数字后回车（直接回车 = 1）: ")
-    if raw is None:
-        logging.warning("没有检测到可用终端（/dev/tty 不可用），无法交互，默认执行「全自动调优」")
-        choice = "1"
-    else:
-        choice = raw.strip() or "1"
+    parser = build_parser()
+    while True:
+        print("\n================ Auto-Tune 动态调优控制台 ================")
+        print("1. 全自动调优（BBR + 基础网络 + 实时测速/降级 + 动态并发/带宽 + 10s守护）")
+        print("2. 单次动态计算并应用（once）")
+        print("3. 查看当前状态与内核参数（check）")
+        print("4. 启动/更新 10s 动态守护服务（watch enable）")
+        print("5. 停止 10s 动态守护服务（watch disable）")
+        print("0. 退出")
+        choice = input("请选择操作: ").strip()
+        if choice == "0":
+            break
+        elif choice == "1":
+            args = parser.parse_args(["auto"])
+            cmd_auto(args)
+        elif choice == "2":
+            args = parser.parse_args(["once", "--speedtest-on-start"])
+            require_root()
+            run_dynamic_cycle(args, do_speedtest=True)
+        elif choice == "3":
+            do_check()
+        elif choice == "4":
+            args = parser.parse_args(["watch", "enable"])
+            require_root()
+            do_enable_watch(args, apply=True)
+        elif choice == "5":
+            do_disable_watch()
+        else:
+            print("无效选项，请重新输入")
 
-    if choice == "1":
-        cmd_auto(argparse.Namespace(
-            iface=None, link_mbit=None, max_orphans=None,
-            no_speedtest=False, no_sysctl_tune=False, allow_fallback_speed=False,
-            no_install_ookla=False, server_id=None,
-            with_dns_cache=False, allow_cidr=[], no_disable_systemd_resolved=False,
-            no_watch=False,
-        ))
-    elif choice == "2":
-        cmd_check(argparse.Namespace())
-    elif choice == "3":
-        cmd_speedtest(argparse.Namespace(no_install_ookla=False, list_servers=False, server_id=None))
-    elif choice == "4":
-        logging.info("默认只允许本机查询（127.0.0.1），不对公网开放。如需给内网其他机器用，用命令行 --allow-cidr 指定网段。")
-        cmd_dns_cache(argparse.Namespace(
-            apply=True, allow_cidr=[], no_disable_systemd_resolved=False,
-            skip_latency_test=False, test_host=None,
-        ))
-    elif choice == "5":
-        do_enable_watch(apply=True)
-    elif choice == "6":
-        do_disable_watch()
-    elif choice == "0":
-        print("已退出，未做任何修改。")
-        sys.exit(0)
-    else:
-        print(f"无效输入: {choice!r}，未做任何修改。")
-        sys.exit(1)
+
+def build_parser():
+    parser = argparse.ArgumentParser(description="全功能动态网络调优与 10s 守护工具")
+    parser.add_argument(
+        "mode",
+        choices=["auto", "once", "watch", "check", "menu"],
+        default="auto",
+        nargs="?",
+        help="运行模式，默认 auto",
+    )
+    parser.add_argument("subaction", nargs="?", default=None, help="watch 模式下的 enable / disable")
+    parser.add_argument("--interval", type=int, default=10, help="动态计算与调整周期（秒），默认 10")
+    parser.add_argument("--base-mbit", type=float, default=100.0, help="基准/兜底带宽上限（Mbps），默认 100")
+    parser.add_argument("--link-mbit", type=float, default=None, help="强制指定链路带宽上限（Mbps）")
+    parser.add_argument("--iface", type=str, default=None, help="指定主网卡名，默认自动探测")
+    parser.add_argument("--server-id", type=str, default=None, help="指定 Ookla 测速节点 ID")
+    parser.add_argument("--speedtest-on-start", action="store_true", help="启动时执行一次 Ookla 测速")
+    parser.add_argument("--speedtest-every", type=int, default=0, help="每隔 N 个周期重新测速一次（0 表示不周期重测）")
+    parser.add_argument("--no-speedtest", action="store_true", help="跳过 Ookla 实测")
+    parser.add_argument("--no-install-ookla", action="store_true", help="缺失 speedtest CLI 时不自动安装")
+    parser.add_argument("--strict-speedtest", action="store_true", help="要求实测必须成功，失败即中止")
+    parser.add_argument("--no-sysctl-tune", action="store_true", help="跳过基础 sysctl 调优")
+    parser.add_argument("--no-watch", action="store_true", help="auto 模式下不自动启用 systemd 守护")
+    parser.add_argument("--with-dns-cache", action="store_true", help="同时配置本地 dnsmasq DNS 缓存")
+    parser.add_argument("--allow-cidr", action="append", default=[], help="dnsmasq 监听地址/网段（可多次指定）")
+    parser.add_argument("--no-disable-systemd-resolved", action="store_true", help="保留 systemd-resolved")
+    parser.add_argument("--dry-run", action="store_true", help="仅计算与打印，不修改系统文件或 sysctl")
+    return parser
 
 
 def main():
-    ap = argparse.ArgumentParser(description="auto-tune: BBR + sysctl + 默认 10s 自动同步校准")
-    sub = ap.add_subparsers(dest="command")
+    parser = build_parser()
+    args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format=LOG_FORMAT)
 
-    p_check = sub.add_parser("check", help="只读检查当前 BBR/sysctl/DNS/10s守护 状态")
-    p_check.set_defaults(func=cmd_check)
-
-    p_bbr = sub.add_parser("enable-bbr", help="开启 BBR + fq")
-    p_bbr.add_argument("--apply", action="store_true", help="真正写入并生效；不加则只打印计划")
-    p_bbr.set_defaults(func=cmd_enable_bbr)
-
-    p_sysctl = sub.add_parser("tune-sysctl", help="调 TCP buffer / conntrack / max_orphans / 常规网络参数")
-    p_sysctl.add_argument("--speed-mbit", dest="speed_mbit", type=int, help="按链路速率(Mbps)决定 buffer 大小")
-    p_sysctl.add_argument("--max-orphans", dest="max_orphans", type=int, help="手动指定 net.ipv4.tcp_max_orphans 上限")
-    p_sysctl.add_argument("--apply", action="store_true", help="真正写入并生效；不加则只打印计划")
-    p_sysctl.set_defaults(func=cmd_tune_sysctl)
-
-    p_auto = sub.add_parser("auto", help="全自动：测速 -> 开 BBR -> 调 sysctl -> 默认开启 10s 自动守护")
-    p_auto.add_argument("--iface", help="手动指定网卡")
-    p_auto.add_argument("--link-mbit", dest="link_mbit", type=int, help="手动指定链路速率(Mbit)，跳过测速")
-    p_auto.add_argument("--max-orphans", dest="max_orphans", type=int, help="手动指定 net.ipv4.tcp_max_orphans 上限")
-    p_auto.add_argument("--no-speedtest", dest="no_speedtest", action="store_true", help="跳过实测，改用网卡/历史记录")
-    p_auto.add_argument("--allow-fallback-speed", dest="allow_fallback_speed", action="store_true",
-                        help="实测失败时允许降级使用网卡/历史/保守值继续调优")
-    p_auto.add_argument("--no-sysctl-tune", dest="no_sysctl_tune", action="store_true", help="跳过常规 sysctl 调优")
-    p_auto.add_argument("--no-install-ookla", dest="no_install_ookla", action="store_true", help="测速时不要自动安装 Ookla CLI")
-    p_auto.add_argument("--server-id", dest="server_id", help="指定 Ookla 测速服务器 ID")
-    p_auto.add_argument("--with-dns-cache", dest="with_dns_cache", action="store_true", help="同时安装配置本地 unbound DNS 缓存")
-    p_auto.add_argument("--allow-cidr", dest="allow_cidr", action="append", help="配合 --with-dns-cache 放行信任网段")
-    p_auto.add_argument("--no-disable-systemd-resolved", dest="no_disable_systemd_resolved", action="store_true",
-                        help="不禁用 systemd-resolved，也不改 /etc/resolv.conf")
-    p_auto.add_argument("--no-watch", dest="no_watch", action="store_true",
-                        help="本次调优后不启用 10 秒自动校准守护（默认自动启用）")
-    p_auto.set_defaults(func=cmd_auto)
-
-    p_speedtest = sub.add_parser("speedtest", help="用 Ookla 官方 CLI 测一次真实上传/下载速度")
-    p_speedtest.add_argument("--no-install-ookla", dest="no_install_ookla", action="store_true", help="不自动安装 Ookla CLI")
-    p_speedtest.add_argument("--list-servers", dest="list_servers", action="store_true", help="列出附近测速服务器")
-    p_speedtest.add_argument("--server-id", dest="server_id", help="指定测速服务器 ID")
-    p_speedtest.set_defaults(func=cmd_speedtest)
-
-    p_dns = sub.add_parser("dns-cache", help="安装配置本地 unbound DNS 缓存（默认仅本机可用）")
-    p_dns.add_argument("--apply", action="store_true", help="真正安装/写入并生效")
-    p_dns.add_argument("--allow-cidr", dest="allow_cidr", action="append", help="额外放行的信任网段")
-    p_dns.add_argument("--no-disable-systemd-resolved", dest="no_disable_systemd_resolved", action="store_true",
-                        help="不禁用 systemd-resolved，也不改 /etc/resolv.conf")
-    p_dns.add_argument("--skip-latency-test", dest="skip_latency_test", action="store_true", help="跳过 ping 延迟测试")
-    p_dns.add_argument("--test-host", dest="test_host", action="append", help="自定义延迟测试目标主机")
-    p_dns.set_defaults(func=cmd_dns_cache)
-
-    p_watch = sub.add_parser("watch", help="管理每 10 秒自动检查与校准守护服务")
-    p_watch.add_argument("action", choices=["enable", "disable", "status"], help="启用、禁用或查看状态")
-    p_watch.set_defaults(func=cmd_watch)
-
-    args = ap.parse_args()
-    setup_logging()
-
-    if args.command is None:
+    if args.mode == "menu":
         run_menu()
-    else:
-        args.func(args)
+        return
+
+    if args.mode == "check":
+        do_check()
+        return
+
+    if args.mode == "auto":
+        cmd_auto(args)
+        return
+
+    if args.mode == "once":
+        require_root()
+        run_dynamic_cycle(args, do_speedtest=args.speedtest_on_start)
+        return
+
+    if args.mode == "watch":
+        if args.subaction == "enable":
+            require_root()
+            do_enable_watch(args, apply=True)
+            return
+        if args.subaction == "disable":
+            do_disable_watch()
+            return
+
+        require_root()
+        tick = 0
+        while True:
+            tick += 1
+            do_st = args.speedtest_on_start if tick == 1 else False
+            if args.speedtest_every > 0 and tick % args.speedtest_every == 0:
+                do_st = True
+            try:
+                run_dynamic_cycle(args, do_speedtest=do_st)
+            except Exception as e:
+                logging.error("本轮动态调整异常（已保护继续运行）: %s", e)
+            time.sleep(max(2, args.interval))
 
 
 if __name__ == "__main__":
     main()
-
-PYEOF
-chmod +x "$PY_PATH"
-exec python3 "$PY_PATH" "$@"
