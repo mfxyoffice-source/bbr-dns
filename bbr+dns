@@ -2,6 +2,7 @@
 # auto-tune.sh —— 一键安装/运行入口（bash 外壳 + 内嵌 Python payload）
 #
 # 用法：
+#   bash auto-tune.sh
 #   bash <(curl -Ls https://raw.githubusercontent.com/mfxyoffice-source/auto-tune/main/auto-tune.sh)
 #
 set -Eeuo pipefail
@@ -14,8 +15,6 @@ if [[ "$(id -u)" -ne 0 ]]; then
     exit 1
 fi
 
-# 环境准备：只安装真正需要的基础工具；本脚本不使用 pip，也不安装 python3-pip。
-# 不安装/重启 openssh-server，避免影响当前 SSH 连接。
 install_python3() {
     command -v python3 >/dev/null 2>&1 && return 0
     echo "[环境] 未发现 Python3，尝试通过系统包管理器安装..."
@@ -38,13 +37,30 @@ install_python3() {
     command -v python3 >/dev/null 2>&1
 }
 
-# 无 Python3 且软件源也不可达时，仍可用纯 Bash 完成核心 BBR/sysctl 调优。
+calc_bash_max_orphans() {
+    local mem_kb=0 mem_mb=0 target=65536
+    if [[ -r /proc/meminfo ]]; then
+        mem_kb=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)
+    fi
+    if [[ "$mem_kb" =~ ^[0-9]+$ ]] && [[ "$mem_kb" -gt 0 ]]; then
+        mem_mb=$(( mem_kb / 1024 ))
+        target=$(( mem_mb * 128 ))
+        if [[ "$target" -lt 16384 ]]; then
+            target=16384
+        elif [[ "$target" -gt 131072 ]]; then
+            target=131072
+        fi
+    fi
+    echo "$target"
+}
+
 shell_fallback_tune() {
     echo "=============================================================="
     echo "Python3 不可用，进入纯 Bash 兼容模式（不测速、不配置 DNS 缓存）"
     echo "=============================================================="
     mkdir -p "$CONFIG_DIR" /etc/sysctl.d /etc/modules-load.d
-    local cc="" avail=""
+    local cc="" avail="" max_orphans=""
+    max_orphans="$(calc_bash_max_orphans)"
     if command -v sysctl >/dev/null 2>&1; then
         avail="$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null || true)"
         if ! grep -qw bbr <<< "$avail"; then
@@ -64,7 +80,7 @@ BBR_EOF
         else
             echo "[BBR] 当前内核未发现 BBR 支持，跳过；不自动更换内核。"
         fi
-        cat > /etc/sysctl.d/98-auto-tune-extra.conf <<'SYSCTL_EOF'
+        cat > /etc/sysctl.d/98-auto-tune-extra.conf <<SYSCTL_EOF
 # auto-tune fallback: conservative TCP tuning
 net.core.rmem_max = 16777216
 net.core.wmem_max = 16777216
@@ -75,6 +91,7 @@ net.ipv4.tcp_mtu_probing = 1
 net.ipv4.tcp_tw_reuse = 1
 net.ipv4.tcp_fin_timeout = 15
 net.ipv4.tcp_keepalive_time = 300
+net.ipv4.tcp_max_orphans = ${max_orphans}
 net.ipv4.ip_local_port_range = 1024 65535
 net.core.somaxconn = 65535
 net.netfilter.nf_conntrack_max = 262144
@@ -82,7 +99,7 @@ SYSCTL_EOF
         modprobe nf_conntrack 2>/dev/null || true
         echo nf_conntrack > /etc/modules-load.d/auto-tune-nf-conntrack.conf
         sysctl --system >/dev/null 2>&1 || true
-        echo "[SYSCTL] 已写入保守参数并尝试生效。"
+        echo "[SYSCTL] 已写入保守参数（tcp_max_orphans=${max_orphans}）并尝试生效。"
     else
         echo "[错误] 找不到 sysctl，无法执行内核网络调优。"
         return 1
@@ -106,7 +123,7 @@ auto-tune.py — 单文件版 VPS 网络调优工具（不含出口限速功能�
 
 集成能力：
   1. BBR / 拥塞控制调优（check / enable-bbr）
-  2. TCP buffer / conntrack 表 / 常规网络参数调优（tune-sysctl）
+  2. TCP buffer / conntrack 表 / tcp_max_orphans / 常规网络参数调优（tune-sysctl）
   3. 真实带宽探测（speedtest），用 Ookla 官方 CLI 多线程实测，没装会自动安装（需要 root）
   4. 本地 DNS 缓存（dns-cache），基于 unbound，按 CPU/内存自动分配线程数和缓存大小
 
@@ -128,28 +145,6 @@ auto-tune.py — 单文件版 VPS 网络调优工具（不含出口限速功能�
   - dns-cache 默认只允许本机（127.0.0.0/8、::1/128）查询，绝不默认开放给公网——
     开放给 0.0.0.0/0 的递归解析器很容易被当成 DNS 放大攻击的跳板，云厂商也可能因此封号。
     如果确实需要给内网其他机器提供服务，用 --allow-cidr 显式加白名单网段。
-
-============================== 一键安装 ==============================
-curl -fsSL https://raw.githubusercontent.com/YOUR_GITHUB_USERNAME/YOUR_REPO_NAME/main/auto-tune.py | sudo python3 -
-========================================================================
-跑起来后会弹出数字菜单，直接回车 = 默认执行「全自动调优」，不需要再敲任何参数。
-
-菜单：
-  1) 全自动调优（默认）  探测网卡/带宽 -> 开 BBR -> 调 sysctl
-  2) 只读检查            查看当前 BBR/sysctl/DNS 状态，不改任何东西
-  3) 测速                安装/使用 Ookla CLI 测真实带宽，识别测速服务器信息
-  4) 本地 DNS 缓存       安装配置 unbound，仅监听本机，不对公网开放
-  0) 退出
-
-也支持直接带子命令跑（脚本自动化 / CI 场景用，跳过菜单）：
-  sudo python3 auto-tune.py check
-  sudo python3 auto-tune.py enable-bbr --apply
-  sudo python3 auto-tune.py tune-sysctl --apply
-  sudo python3 auto-tune.py speedtest                       # 测速+识别服务器信息
-  sudo python3 auto-tune.py speedtest                         # 没装 Ookla CLI 会自动先装再测
-  sudo python3 auto-tune.py dns-cache --apply                 # 装 unbound，仅本机可用
-  sudo python3 auto-tune.py dns-cache --apply --allow-cidr 10.0.0.0/8   # 额外放行内网段
-  sudo python3 auto-tune.py auto                              # --link-mbit 不给则自动测速
 """
 
 import argparse
@@ -168,7 +163,6 @@ CONFIG_DIR = "/etc/auto-tune"
 STATE_PATH = f"{CONFIG_DIR}/last-known-speed.mbit"
 SYSCTL_BACKUP_DIR = "/etc/auto-tune/sysctl-backup"
 SYSCTL_TUNE_FILE = "/etc/sysctl.d/99-auto-tune.conf"
-# 用独立文件名，避免跟网上一些同样叫 99-auto-tune.conf 的第三方脚本互相覆盖
 SYSCTL_EXTRA_FILE = "/etc/sysctl.d/98-auto-tune-extra.conf"
 MODULES_LOAD_FILE = "/etc/modules-load.d/auto-tune-nf-conntrack.conf"
 
@@ -179,10 +173,6 @@ RESOLV_BACKUP_DIR = "/etc/auto-tune/resolv-backup"
 
 DEFAULT_DNS_TEST_HOSTS = ["1.1.1.1", "8.8.8.8", "www.baidu.com"]
 
-
-# --------------------------------------------------------------------------
-# 通用工具
-# --------------------------------------------------------------------------
 
 def setup_logging():
     handlers = [logging.StreamHandler(sys.stdout)]
@@ -215,8 +205,6 @@ def require_root():
 
 
 def get_self_path():
-    """通过 `curl | python3 -` 管道方式运行时 __file__ 未定义，会抛 NameError；
-    这种情况下返回 None。"""
     try:
         return os.path.realpath(__file__)
     except NameError:
@@ -238,10 +226,8 @@ def detect_pkg_manager():
 
 
 def install_packages(pkgs):
-    """按发行版用对应包管理器安装一批包，返回是否成功（不中断整个流程，失败会记录日志）。"""
     mgr = detect_pkg_manager()
     if mgr == "apt":
-        # apt-get update 不需要 -y；更新失败不阻断尝试使用本地索引安装。
         run("apt-get update", check=False, timeout=120)
         install_cmd = f"apt-get install -y {' '.join(pkgs)}"
     elif mgr in ("dnf", "yum"):
@@ -262,10 +248,6 @@ def install_packages(pkgs):
         logging.error("安装 %s 失败，请检查网络或包名是否适配你的发行版", pkgs)
     return out_ok
 
-
-# --------------------------------------------------------------------------
-# BBR / sysctl 部分
-# --------------------------------------------------------------------------
 
 def get_sysctl(key):
     out = run(f"sysctl -n {key}", check=False).strip()
@@ -332,13 +314,14 @@ def cmd_check(args):
         "net.ipv4.tcp_rmem", "net.ipv4.tcp_wmem",
         "net.core.rmem_max", "net.core.wmem_max",
         "net.ipv4.tcp_fastopen", "net.ipv4.tcp_mtu_probing",
-        "net.ipv4.tcp_syncookies", "net.core.somaxconn",
+        "net.ipv4.tcp_max_orphans", "net.ipv4.tcp_fin_timeout",
+        "net.ipv4.tcp_tw_reuse", "net.ipv4.tcp_syncookies",
+        "net.core.somaxconn", "net.netfilter.nf_conntrack_max",
     ]:
         print(f"  {key} = {get_sysctl(key)}")
 
 
 def do_enable_bbr(apply):
-    """返回 True 表示 BBR+fq 已生效（本次写入或本来就是），False 表示不支持/未执行。"""
     available = get_available_congestion_controls()
     if "bbr" not in available:
         logging.error(
@@ -390,22 +373,15 @@ def cmd_enable_bbr(args):
     do_enable_bbr(args.apply)
 
 
-# --------------------------------------------------------------------------
-# TCP buffer / conntrack / 其它常规 sysctl 调优
-# --------------------------------------------------------------------------
-
 def compute_buffer_bytes(speed_mbit):
-    """按链路速率分档给 TCP 读写 buffer 定一个合理上限。
-    档位越高不代表越好——buffer 太大在丢包网络里反而会加剧 bufferbloat（排队延迟）。"""
     if speed_mbit is None or speed_mbit < 100:
-        return 16 * 1024 * 1024   # 16MB
+        return 16 * 1024 * 1024
     if speed_mbit < 500:
-        return 32 * 1024 * 1024   # 32MB
-    return 64 * 1024 * 1024       # 64MB
+        return 32 * 1024 * 1024
+    return 64 * 1024 * 1024
 
 
 def compute_conntrack_max(established):
-    """按当前并发连接数分档给 conntrack 表定大小，而不是按带宽。"""
     if established is None:
         return 262144
     if established >= 1000:
@@ -415,10 +391,21 @@ def compute_conntrack_max(established):
     return 262144
 
 
-def do_tune_sysctl(apply, speed_mbit=None, established=None):
-    """写 TCP buffer / conntrack / 常规网络参数，跟 BBR 是分开的独立文件（SYSCTL_EXTRA_FILE）。"""
+def compute_max_orphans(mem_mb=None, custom_max_orphans=None):
+    if custom_max_orphans is not None and custom_max_orphans > 0:
+        return int(custom_max_orphans)
+    if mem_mb is None:
+        mem_mb = detect_mem_mb()
+    if mem_mb is None or mem_mb <= 0:
+        return 65536
+    target = mem_mb * 128
+    return max(16384, min(131072, target))
+
+
+def do_tune_sysctl(apply, speed_mbit=None, established=None, max_orphans=None):
     buffer_bytes = compute_buffer_bytes(speed_mbit)
     conntrack_max = compute_conntrack_max(established)
+    orphans_limit = compute_max_orphans(mem_mb=detect_mem_mb(), custom_max_orphans=max_orphans)
 
     lines = [
         f"net.core.rmem_max = {buffer_bytes}",
@@ -430,14 +417,15 @@ def do_tune_sysctl(apply, speed_mbit=None, established=None):
         "net.ipv4.tcp_tw_reuse = 1",
         "net.ipv4.tcp_fin_timeout = 15",
         "net.ipv4.tcp_keepalive_time = 300",
+        f"net.ipv4.tcp_max_orphans = {orphans_limit}",
         "net.ipv4.ip_local_port_range = 1024 65535",
         "net.core.somaxconn = 65535",
         f"net.netfilter.nf_conntrack_max = {conntrack_max}",
     ]
 
     logging.info(
-        "计划写入 %s（buffer=%s字节 conntrack_max=%s，依据：speed=%smbit established=%s）：\n  %s",
-        SYSCTL_EXTRA_FILE, buffer_bytes, conntrack_max, speed_mbit, established,
+        "计划写入 %s（buffer=%s字节 conntrack_max=%s max_orphans=%s，依据：speed=%smbit established=%s）：\n  %s",
+        SYSCTL_EXTRA_FILE, buffer_bytes, conntrack_max, orphans_limit, speed_mbit, established,
         "\n  ".join(lines),
     )
 
@@ -474,12 +462,8 @@ def cmd_tune_sysctl(args):
             logging.info("未指定 --speed-mbit，也没有历史记录，按 <100mbit 档位处理（更保守的 buffer）")
     established = detect_established_connections()
     logging.info("探测到并发连接数: %s", established)
-    do_tune_sysctl(args.apply, speed_mbit=speed_mbit, established=established)
+    do_tune_sysctl(args.apply, speed_mbit=speed_mbit, established=established, max_orphans=args.max_orphans)
 
-
-# --------------------------------------------------------------------------
-# 自动探测：网卡 / 链路速率
-# --------------------------------------------------------------------------
 
 def detect_default_iface():
     out = run("ip route get 1.1.1.1 2>/dev/null", check=False)
@@ -504,16 +488,11 @@ def detect_link_speed_mbit(iface):
     return None
 
 
-# --------------------------------------------------------------------------
-# Ookla speedtest CLI 集成
-# --------------------------------------------------------------------------
-
 def get_ookla_binary():
     return shutil.which("speedtest")
 
 
 def _do_install_ookla():
-    """实际安装逻辑，不做 root 检查（由调用方决定要不要硬性要求 root）。"""
     if get_ookla_binary():
         logging.info("检测到已安装 Ookla speedtest CLI，跳过安装")
         return True
@@ -538,15 +517,7 @@ def _do_install_ookla():
     return False
 
 
-def install_ookla_cli():
-    """显式安装入口（硬性要求 root，权限不够直接退出）：用于用户主动要求安装的场景。"""
-    require_root()
-    return _do_install_ookla()
-
-
 def ensure_ookla_installed():
-    """自动测速前的静默确保步骤：已装则直接返回 True；没装且是 root 则自动装；
-    不是 root 则只警告一句，不中断整个流程（调用方会因为拿不到 binary 而优雅地报错）。"""
     if get_ookla_binary():
         return True
     if os.geteuid() != 0:
@@ -559,26 +530,23 @@ def ensure_ookla_installed():
 def list_ookla_servers():
     binary = get_ookla_binary()
     if not binary:
-        logging.error("未安装 Ookla speedtest CLI，无法列出服务器（自动安装可能因权限或网络原因失败，可手动运行 speedtest --list-servers 重试，或参考 https://www.speedtest.net/apps/cli 手动安装）")
+        logging.error("未安装 Ookla speedtest CLI，无法列出服务器")
         return []
     out = run(f"{binary} --servers --accept-license --accept-gdpr -f json 2>/dev/null", check=False, timeout=20)
     try:
         data = json.loads(out)
         return data.get("servers", [])
     except (json.JSONDecodeError, AttributeError):
-        text = run(f"{binary} --servers --accept-license --accept-gdpr 2>/dev/null", check=False, timeout=20)
-        return text
+        return run(f"{binary} --servers --accept-license --accept-gdpr 2>/dev/null", check=False, timeout=20)
 
 
 def run_ookla_speedtest(server_id=None, timeout=120):
-    """运行 Ookla CLI。保留 stderr/退出码用于诊断，并兼容 JSON 与人类可读输出。"""
     binary = get_ookla_binary()
     if not binary:
         logging.error("找不到 speedtest 可执行文件")
         return None
 
     logging.info("测速程序: %s", binary)
-    # 识别同名的两类程序：Ookla 官方 CLI 与 Python speedtest-cli。
     try:
         help_proc = subprocess.run([binary, "--help"], capture_output=True, text=True, timeout=10)
         help_text = (help_proc.stdout or "") + (help_proc.stderr or "")
@@ -586,7 +554,6 @@ def run_ookla_speedtest(server_id=None, timeout=120):
         help_text = ""
     is_python_cli = "--json" in help_text and "--format" not in help_text
     if is_python_cli:
-        logging.info("识别到 Python speedtest-cli，使用 --json 参数测速")
         server_args = ["--server", str(server_id)] if server_id else []
         attempts = [server_args + ["--json"]]
     else:
@@ -619,7 +586,6 @@ def run_ookla_speedtest(server_id=None, timeout=120):
                 data = json.loads(stdout)
                 break
             except json.JSONDecodeError:
-                # 有些发行版装到同名的 speedtest-cli，输出不是 Ookla JSON。
                 pass
         logging.warning("本次未得到 JSON 结果；stdout=%r stderr=%r", stdout[:250], stderr[:350])
 
@@ -635,20 +601,18 @@ def run_ookla_speedtest(server_id=None, timeout=120):
         down = data.get("download") or {}
         up = data.get("upload") or {}
         ping = data.get("ping") or {}
-        # Python speedtest-cli 的 JSON 顶层 download/upload 单位是 bit/s；
-        # Ookla CLI 则是 download.bandwidth/upload.bandwidth，单位为 byte/s。
         if isinstance(down, (int, float)) and isinstance(up, (int, float)):
             down_mbit = float(down) / 1_000_000
             up_mbit = float(up) / 1_000_000
             server = data.get("server") or {}
-            logging.info("Python speedtest-cli JSON 解析成功：上传 %.2f Mbit/s，下载 %.2f Mbit/s", up_mbit, down_mbit)
             return {
                 "down_mbit": down_mbit, "up_mbit": up_mbit,
                 "ping_ms": ping.get("latency") if isinstance(ping, dict) else ping,
                 "jitter_ms": None,
                 "server_name": server.get("sponsor") or server.get("name"),
                 "server_location": f"{server.get('name', '')} ({server.get('country', '')})".strip(),
-                "server_host": server.get("host"), "isp": data.get("client", {}).get("isp") if isinstance(data.get("client"), dict) else None,
+                "server_host": server.get("host"),
+                "isp": data.get("client", {}).get("isp") if isinstance(data.get("client"), dict) else None,
                 "result_url": data.get("share"),
             }
         server = data.get("server") or {}
@@ -667,12 +631,9 @@ def run_ookla_speedtest(server_id=None, timeout=120):
                 "isp": data.get("isp"),
                 "result_url": result.get("url"),
             }
-        logging.warning("Ookla JSON 中没有有效的 download/upload.bandwidth 字段: %s", str(data)[:500])
 
-    # 兼容 python speedtest-cli / 其他 speedtest 同名程序的文本输出。
     try:
-        text_args = server_args if is_python_cli else server_args
-        proc = subprocess.run([binary] + text_args, capture_output=True, text=True, timeout=timeout)
+        proc = subprocess.run([binary] + server_args, capture_output=True, text=True, timeout=timeout)
         output = (proc.stdout or "") + "\n" + (proc.stderr or "")
         md = re.search(r"Download\s*:\s*([0-9.]+)\s*([KMG])?(?:bit/s|bps)", output, re.I)
         mu = re.search(r"Upload\s*:\s*([0-9.]+)\s*([KMG])?(?:bit/s|bps)", output, re.I)
@@ -684,29 +645,20 @@ def run_ookla_speedtest(server_id=None, timeout=120):
             return v / 1000 if unit == "K" else (v * 1000 if unit == "G" else v)
         down_mbit, up_mbit = text_mbit(md), text_mbit(mu)
         if down_mbit or up_mbit:
-            logging.info("已从文本测速结果解析到速度")
             return {"down_mbit": down_mbit, "up_mbit": up_mbit, "ping_ms": None,
                     "jitter_ms": None, "server_name": "文本测速结果", "server_location": "",
                     "server_host": None, "isp": None, "result_url": None}
-        logging.error("测速程序没有返回可识别的速度。最后输出: %s", output.strip()[:600] or "(stdout/stderr 均为空)")
-    except subprocess.TimeoutExpired:
-        logging.error("文本格式测速也超时")
-    except OSError as e:
-        logging.error("文本格式测速启动失败: %s", e)
+    except (subprocess.TimeoutExpired, OSError) as e:
+        logging.error("文本格式测速失败: %s", e)
     return None
 
 
 def detect_link_speed_via_speedtest(server_id=None, no_install=False):
-    """统一测速入口：只用 Ookla 官方 CLI，没有内置兜底测速。
-    没装且允许自动安装（未加 no_install 且当前是 root）时会先自动装上再测；
-    装不上或测速失败，直接返回 None，交给调用方走下一优先级（网卡自报/历史记录/默认值）。"""
     if not no_install:
         ensure_ookla_installed()
-
     if not get_ookla_binary():
         logging.warning("Ookla speedtest CLI 不可用，跳过实测这一步")
         return None
-
     r = run_ookla_speedtest(server_id=server_id)
     if r and (r.get("down_mbit") or r.get("up_mbit")):
         return r
@@ -736,13 +688,12 @@ def print_speedtest_result(r):
 
 
 def cmd_speedtest(args):
-    if not args.no_install_ookla:
-        ensure_ookla_installed()
-
     if args.list_servers:
+        if not args.no_install_ookla:
+            ensure_ookla_installed()
         servers = list_ookla_servers()
         if isinstance(servers, list) and servers:
-            print("附近可用测速服务器（挑一个固定用，比如同机房/同线路厂商，方便结果可比较）：")
+            print("附近可用测速服务器：")
             for s in servers[:15]:
                 print(f"  id={s.get('id')}\t{s.get('name')}\t{s.get('location')}, {s.get('country')}")
         elif isinstance(servers, str) and servers.strip():
@@ -781,10 +732,6 @@ def detect_established_connections():
         return None
 
 
-# --------------------------------------------------------------------------
-# 本地 DNS 缓存（unbound）
-# --------------------------------------------------------------------------
-
 def detect_cpu_count():
     try:
         n = os.cpu_count()
@@ -794,7 +741,6 @@ def detect_cpu_count():
 
 
 def detect_mem_mb():
-    """读 /proc/meminfo 拿总内存（MB），比依赖外部 free 命令更少一个依赖。读取失败返回 None。"""
     try:
         with open("/proc/meminfo") as f:
             for line in f:
@@ -807,7 +753,6 @@ def detect_mem_mb():
 
 
 def compute_dns_cache_size_kb(mem_mb):
-    """按内存分档给 unbound 的 msg-cache / rrset-cache 定大小（单位 KB，配置文件里写作 'Nk'）。"""
     if mem_mb is None or mem_mb <= 2048:
         return 20000
     if mem_mb <= 8192:
@@ -816,17 +761,13 @@ def compute_dns_cache_size_kb(mem_mb):
 
 
 def build_unbound_conf(num_threads, cache_kb, allow_cidrs):
-    """生成 unbound.conf 内容。access-control 默认只放行本机（127.0.0.0/8、::1/128），
-    allow_cidrs 是用户显式加的额外白名单网段——绝不默认放行 0.0.0.0/0，
-    避免这台机器变成公网可用的开放 DNS 递归解析器（DNS 放大攻击的常见跳板）。"""
+    allow_cidrs = allow_cidrs or []
     access_lines = ["    access-control: 127.0.0.0/8 allow", "    access-control: ::1/128 allow"]
     for cidr in allow_cidrs:
         access_lines.append(f"    access-control: {cidr} allow")
 
     interfaces = ["    interface: 127.0.0.1"]
     if allow_cidrs:
-        # 只有显式加了信任网段时才监听所有接口（否则给内网用也收不到包）；
-        # 没加任何 --allow-cidr 时只监听回环地址，从物理上保证进不来外部流量。
         interfaces = ["    interface: 0.0.0.0", "    interface: ::0"]
 
     return "server:\n" + \
@@ -853,8 +794,9 @@ def backup_file(path, backup_dir, label):
     os.makedirs(backup_dir, exist_ok=True)
     ts = datetime.now().strftime("%Y%m%d-%H%M%S")
     backup_path = os.path.join(backup_dir, f"{label}-{ts}.bak")
-    shutil.copy2(path, backup_path) if not os.path.islink(path) else None
-    if os.path.islink(path):
+    if not os.path.islink(path):
+        shutil.copy2(path, backup_path)
+    else:
         target = os.readlink(path)
         with open(backup_path, "w") as f:
             f.write(f"# 原 {path} 是指向 {target} 的符号链接\n")
@@ -864,7 +806,7 @@ def backup_file(path, backup_dir, label):
 
 def do_setup_dns_cache(apply, allow_cidrs, disable_systemd_resolved=True):
     require_root()
-    established = detect_established_connections()
+    allow_cidrs = allow_cidrs or []
     cpu = detect_cpu_count()
     mem_mb = detect_mem_mb()
     cache_kb = compute_dns_cache_size_kb(mem_mb)
@@ -872,8 +814,7 @@ def do_setup_dns_cache(apply, allow_cidrs, disable_systemd_resolved=True):
     if allow_cidrs:
         logging.warning(
             "你指定了额外放行网段: %s —— unbound 将对这些网段开放递归解析。"
-            "务必确认这些网段是你信任的内网/私有网络，不要放行公网段（如 0.0.0.0/0），"
-            "否则这台机器很容易被当成 DNS 放大攻击的跳板，还可能被云厂商判定异常流量。",
+            "务必确认这些网段是你信任的内网/私有网络，不要放行公网段（如 0.0.0.0/0）。",
             ", ".join(allow_cidrs),
         )
     conf_content = build_unbound_conf(cpu, cache_kb, allow_cidrs)
@@ -889,7 +830,6 @@ def do_setup_dns_cache(apply, allow_cidrs, disable_systemd_resolved=True):
         logging.info("[dry-run] 未加 --apply，不会真正安装/写入。确认无误后加 --apply 执行。")
         return False
 
-    # 1. 安装 unbound（+ dns-root-data 提供根提示文件）
     if not shutil.which("unbound"):
         logging.info("安装 unbound ...")
         if not install_packages(["unbound", "dns-root-data"]):
@@ -898,16 +838,13 @@ def do_setup_dns_cache(apply, allow_cidrs, disable_systemd_resolved=True):
     else:
         logging.info("unbound 已安装，跳过安装步骤")
 
-    # 2. 备份并写入 unbound.conf
     backup_file(UNBOUND_CONF, UNBOUND_BACKUP_DIR, "unbound.conf")
     os.makedirs(os.path.dirname(UNBOUND_CONF), exist_ok=True)
     with open(UNBOUND_CONF, "w") as f:
         f.write(conf_content)
 
     checkconf_out = run("unbound-checkconf", check=False)
-    if "no errors" not in checkconf_out.lower() and "no error" not in checkconf_out.lower() and checkconf_out.strip():
-        # unbound-checkconf 正常时通常输出 "unbound-checkconf: no errors in ..."；
-        # 没匹配到关键字也不直接判失败（不同版本措辞可能略有差异），只是把原始输出记下来供你核对
+    if checkconf_out.strip():
         logging.info("unbound-checkconf 输出: %s", checkconf_out.strip())
     run("systemctl enable unbound", check=False)
     restart_ok = subprocess.run("systemctl restart unbound", shell=True, timeout=20).returncode == 0
@@ -916,7 +853,6 @@ def do_setup_dns_cache(apply, allow_cidrs, disable_systemd_resolved=True):
         return False
     logging.info("unbound 已启动并设为开机自启")
 
-    # 3. 切换本机 DNS 到 127.0.0.1（仅在 unbound 确认启动成功后才动 resolv.conf）
     if disable_systemd_resolved:
         run("systemctl stop systemd-resolved", check=False)
         run("systemctl disable systemd-resolved", check=False)
@@ -929,11 +865,6 @@ def do_setup_dns_cache(apply, allow_cidrs, disable_systemd_resolved=True):
     with open(RESOLV_CONF, "w") as f:
         f.write("nameserver 127.0.0.1\n")
     logging.info("已将 /etc/resolv.conf 指向本地 unbound（127.0.0.1）")
-    logging.warning(
-        "注意：部分发行版的 NetworkManager/systemd-resolved 重启网络服务或系统重启后，"
-        "可能会重新生成 /etc/resolv.conf 覆盖这次改动。如果发现改动没保留住，"
-        "需要在对应的网络管理工具里禁用它对 resolv.conf 的自动管理，脚本不做进一步处理。"
-    )
     return True
 
 
@@ -958,10 +889,6 @@ def test_dns_latency(hosts):
         print(f"{host:20s} {last_line}")
 
 
-# --------------------------------------------------------------------------
-# 自装（可选，方便下次直接从 /opt/auto-tune 重跑，不含任何 systemd 服务）
-# --------------------------------------------------------------------------
-
 def install_self():
     os.makedirs(INSTALL_DIR, exist_ok=True)
     install_path = os.path.join(INSTALL_DIR, "auto-tune.py")
@@ -978,17 +905,8 @@ def install_self():
     return install_path
 
 
-# --------------------------------------------------------------------------
-# 全自动调优
-# --------------------------------------------------------------------------
-
 def cmd_auto(args):
-    """全自动：先测速、再调优 —— 实测带宽(自动装 Ookla CLI) -> 开 BBR -> 调 sysctl（TCP buffer / conntrack）。
-    默认不含 DNS 缓存（DNS 会改 resolv.conf、停用 systemd-resolved，影响面较大，需要显式 --with-dns-cache 才会做）。
-    也不做任何出口限速相关的操作。
-    """
     require_root()
-
     logging.info("===== 全自动调优模式：先测速、再调优（不含限速） =====")
 
     iface = args.iface or detect_default_iface()
@@ -996,71 +914,65 @@ def cmd_auto(args):
         logging.warning("自动探测网卡失败，跳过网卡自报速率探测，可用 --iface 指定或 --link-mbit 手动指定带宽")
 
     established = detect_established_connections()
-
     last_known = read_last_known_speed()
     speed_mbit = None
     trust_this_value = False
     speedtest_detail = None
 
-    # 带宽探测优先级：手动指定 > 实测测速(Ookla，真实带宽) > 网卡自报(ethtool/sysfs，
-    # 虚拟网卡常见虚报) > 历史记录 > 保守默认值。
-    # 先测速再调优：这里在开 BBR / 调 sysctl 之前就把这一步做完，后面的 buffer 分档
-    # 才是基于真实测出来的数字，而不是网卡自己吹的数字。
-    # 注意：不管当前并发连接数多高，都会照常实测，不做"高并发时跳过测速"的判断——
-    # 如果你的机器本身流量很大、担心测速结果被干扰，测完自己核对一下数字是否合理即可。
     if args.link_mbit:
         speed_mbit = args.link_mbit
         trust_this_value = True
         logging.info("使用手动指定的链路速率: %smbit", speed_mbit)
     elif args.no_speedtest:
-        logging.info("已加 --no-speedtest，跳过实测，改用网卡自报速率")
+        logging.info("已加 --no-speedtest，跳过实测，改用网卡自报/历史记录")
     else:
         logging.info("第一步：先测速再调优，用 Ookla CLI 实测真实带宽 ...")
-        r = detect_link_speed_via_speedtest(server_id=args.server_id)
+        r = detect_link_speed_via_speedtest(server_id=args.server_id, no_install=args.no_install_ookla)
         speedtest_detail = r
         up_mbit = r.get("up_mbit") if r else None
         down_mbit = r.get("down_mbit") if r else None
         if up_mbit:
-            candidate = int(up_mbit)
+            speed_mbit = int(up_mbit)
             src = r.get("server_name") or "未知节点"
-            logging.info(
-                "实测完成（节点: %s）: 上传≈%.1fmbit 下载≈%.1fmbit",
-                src, up_mbit, down_mbit or 0,
-            )
-            speed_mbit = candidate
+            logging.info("实测完成（节点: %s）: 上传≈%.1fmbit 下载≈%.1fmbit", src, up_mbit, down_mbit or 0)
             trust_this_value = True
         else:
-            logging.warning("实测未能完成（可能是这台机器出不了公网、被墙，或没有 root 权限自动安装 Ookla CLI）")
+            logging.warning("实测未能完成")
 
-    # 正常全自动模式必须拿到本次真实测速结果；不再把网卡标称速率、旧记录或 1000M
-    # 冒充本次实测值。只有用户显式传入 --no-speedtest 时，才允许使用历史/网卡兜底。
-    if not speed_mbit and args.no_speedtest:
+    allow_fallback = args.no_speedtest or args.allow_fallback_speed
+    if not speed_mbit and allow_fallback:
         if iface:
             eth_speed = detect_link_speed_mbit(iface)
             if eth_speed:
                 speed_mbit = eth_speed
                 trust_this_value = True
-                logging.warning("用户显式跳过测速，使用网卡自报速率 %smbit（虚拟网卡可能虚报）", speed_mbit)
+                logging.warning("使用网卡自报速率 %smbit（虚拟网卡可能虚报）", speed_mbit)
         if not speed_mbit and last_known:
             speed_mbit = int(last_known)
             trust_this_value = True
-            logging.warning("用户显式跳过测速，沿用历史速率 %smbit", speed_mbit)
+            logging.warning("沿用历史速率 %smbit", speed_mbit)
+        if not speed_mbit and args.allow_fallback_speed:
+            speed_mbit = 50
+            logging.warning("未拿到实测/网卡/历史速率，使用保守默认值 %smbit 继续调优", speed_mbit)
 
     if not speed_mbit:
-        logging.error("真实测速失败：为避免使用虚假带宽参数，本次停止自动调优，没有写入新的 sysctl 参数。请检查 speedtest 输出/网络，或手动指定 --link-mbit。")
+        logging.error(
+            "真实测速失败：为避免使用虚假带宽参数，本次停止自动调优。"
+            "可传 --link-mbit <Mbps> 或 --allow-fallback-speed 兜底继续。"
+        )
         return
 
     if trust_this_value:
         write_last_known_speed(speed_mbit)
 
-    logging.info("第二步：开始调优 —— 开 BBR + 调 sysctl（基于上面测出的 %smbit）", speed_mbit)
+    logging.info("第二步：开始调优 —— 开 BBR + 调 sysctl（基于 %smbit）", speed_mbit)
     do_enable_bbr(apply=True)
 
     if not args.no_sysctl_tune:
-        do_tune_sysctl(apply=True, speed_mbit=speed_mbit, established=established)
+        do_tune_sysctl(apply=True, speed_mbit=speed_mbit, established=established, max_orphans=args.max_orphans)
 
     if args.with_dns_cache:
-        logging.info("已加 --with-dns-cache，继续配置本地 DNS 缓存（仅本机可用，除非另加 --allow-cidr）")
+        logging.info("已加 --with-dns-cache，继续配置本地 DNS 缓存")
         do_setup_dns_cache(
             apply=True,
             allow_cidrs=args.allow_cidr or [],
@@ -1120,13 +1032,11 @@ def run_menu():
         choice = raw.strip() or "1"
 
     if choice == "1":
-        # 回车默认走这条：探测带宽(自动装 Ookla CLI 并先测速) -> 开 BBR -> 调 sysctl，
-        # 一次性跑完整个链路，中途不再需要任何交互。
         cmd_auto(argparse.Namespace(
-            iface=None, link_mbit=None,
-            no_speedtest=False, no_sysctl_tune=False,
+            iface=None, link_mbit=None, max_orphans=None,
+            no_speedtest=False, no_sysctl_tune=False, allow_fallback_speed=False,
             no_install_ookla=False, server_id=None,
-            with_dns_cache=False, allow_cidr=None, no_disable_systemd_resolved=False,
+            with_dns_cache=False, allow_cidr=[], no_disable_systemd_resolved=False,
         ))
     elif choice == "2":
         cmd_check(argparse.Namespace())
@@ -1135,7 +1045,7 @@ def run_menu():
     elif choice == "4":
         logging.info("默认只允许本机查询（127.0.0.1），不对公网开放。如需给内网其他机器用，用命令行 --allow-cidr 指定网段。")
         cmd_dns_cache(argparse.Namespace(
-            apply=True, allow_cidr=None, no_disable_systemd_resolved=False,
+            apply=True, allow_cidr=[], no_disable_systemd_resolved=False,
             skip_latency_test=False, test_host=None,
         ))
     elif choice == "0":
@@ -1157,55 +1067,41 @@ def main():
     p_bbr.add_argument("--apply", action="store_true", help="真正写入并生效；不加则只打印计划")
     p_bbr.set_defaults(func=cmd_enable_bbr)
 
-    p_sysctl = sub.add_parser("tune-sysctl", help="调 TCP buffer / conntrack 表大小 / 常规网络参数（跟 BBR 分开管理）")
-    p_sysctl.add_argument("--speed-mbit", dest="speed_mbit", type=int,
-                           help="按这个链路速率决定 buffer 大小，不给则用历史记录，都没有则按保守档位处理")
+    p_sysctl = sub.add_parser("tune-sysctl", help="调 TCP buffer / conntrack / max_orphans / 常规网络参数")
+    p_sysctl.add_argument("--speed-mbit", dest="speed_mbit", type=int, help="按链路速率(Mbps)决定 buffer 大小")
+    p_sysctl.add_argument("--max-orphans", dest="max_orphans", type=int, help="手动指定 net.ipv4.tcp_max_orphans 上限")
     p_sysctl.add_argument("--apply", action="store_true", help="真正写入并生效；不加则只打印计划")
     p_sysctl.set_defaults(func=cmd_tune_sysctl)
 
-    p_auto = sub.add_parser("auto", help="全自动：先测速、再调优 —— 探测带宽 -> 开 BBR -> 调 sysctl，一步到位（不含限速）")
-    p_auto.add_argument("--iface", help="手动指定网卡，仅在需要网卡自报速率兜底时用，不给则自动探测默认路由网卡")
-    p_auto.add_argument("--link-mbit", dest="link_mbit", type=int,
-                         help="手动指定链路速率(Mbit)，仅用于 TCP buffer 分档，指定后跳过测速直接使用这个值")
-    p_auto.add_argument("--no-speedtest", dest="no_speedtest", action="store_true",
-                         help="不做实测，直接用网卡自报速率/历史记录/默认值（默认会优先实测）")
-    p_auto.add_argument("--no-sysctl-tune", dest="no_sysctl_tune", action="store_true",
-                         help="不要自动调 TCP buffer/conntrack 表大小等常规 sysctl 参数（默认会调）")
-    p_auto.add_argument("--no-install-ookla", dest="no_install_ookla", action="store_true",
-                         help="测速时不要自动安装 Ookla CLI（默认没装会自动装，需要 root 且能访问 packagecloud.io）；"
-                              "加了这个之后如果没装 Ookla CLI，会直接跳过实测走网卡自报/历史记录")
-    p_auto.add_argument("--server-id", dest="server_id",
-                         help="指定 Ookla 测速服务器 ID，不给则用延迟最低的自动最优节点")
-    p_auto.add_argument("--with-dns-cache", dest="with_dns_cache", action="store_true",
-                         help="同时安装配置本地 unbound DNS 缓存（默认仅本机可用；会停用 systemd-resolved 并改写 resolv.conf）")
-    p_auto.add_argument("--allow-cidr", dest="allow_cidr", action="append",
-                         help="配合 --with-dns-cache 使用：额外放行的信任网段（如内网段），可重复传多次；"
-                              "不传则 DNS 缓存只允许本机查询")
+    p_auto = sub.add_parser("auto", help="全自动：先测速、再调优 —— 探测带宽 -> 开 BBR -> 调 sysctl（不含限速）")
+    p_auto.add_argument("--iface", help="手动指定网卡")
+    p_auto.add_argument("--link-mbit", dest="link_mbit", type=int, help="手动指定链路速率(Mbit)，跳过测速")
+    p_auto.add_argument("--max-orphans", dest="max_orphans", type=int, help="手动指定 net.ipv4.tcp_max_orphans 上限")
+    p_auto.add_argument("--no-speedtest", dest="no_speedtest", action="store_true", help="跳过实测，改用网卡/历史记录")
+    p_auto.add_argument("--allow-fallback-speed", dest="allow_fallback_speed", action="store_true",
+                        help="实测失败时允许降级使用网卡/历史/保守值继续调优")
+    p_auto.add_argument("--no-sysctl-tune", dest="no_sysctl_tune", action="store_true", help="跳过常规 sysctl 调优")
+    p_auto.add_argument("--no-install-ookla", dest="no_install_ookla", action="store_true", help="测速时不要自动安装 Ookla CLI")
+    p_auto.add_argument("--server-id", dest="server_id", help="指定 Ookla 测速服务器 ID")
+    p_auto.add_argument("--with-dns-cache", dest="with_dns_cache", action="store_true", help="同时安装配置本地 unbound DNS 缓存")
+    p_auto.add_argument("--allow-cidr", dest="allow_cidr", action="append", help="配合 --with-dns-cache 放行信任网段")
     p_auto.add_argument("--no-disable-systemd-resolved", dest="no_disable_systemd_resolved", action="store_true",
-                         help="配合 --with-dns-cache 使用：不要停用/禁用 systemd-resolved，也不改 resolv.conf，"
-                              "只安装配置 unbound 本身（适合你想自己手动接管切换的场景）")
+                        help="不禁用 systemd-resolved，也不改 /etc/resolv.conf")
     p_auto.set_defaults(func=cmd_auto)
 
-    p_speedtest = sub.add_parser("speedtest", help="用 Ookla 官方 CLI 测一次真实上传/下载速度并识别测速服务器信息")
-    p_speedtest.add_argument("--no-install-ookla", dest="no_install_ookla", action="store_true",
-                              help="没装 Ookla CLI 时不要自动安装（默认没装会自动装，需要 root 权限）")
-    p_speedtest.add_argument("--list-servers", dest="list_servers", action="store_true",
-                              help="只列出附近可用的测速服务器（id/名称/位置），不测速；没装 Ookla CLI 会先自动装")
-    p_speedtest.add_argument("--server-id", dest="server_id",
-                              help="指定测速服务器 ID（配合 --list-servers 查到的 id 使用），不给则自动选最优节点")
+    p_speedtest = sub.add_parser("speedtest", help="用 Ookla 官方 CLI 测一次真实上传/下载速度")
+    p_speedtest.add_argument("--no-install-ookla", dest="no_install_ookla", action="store_true", help="不自动安装 Ookla CLI")
+    p_speedtest.add_argument("--list-servers", dest="list_servers", action="store_true", help="列出附近测速服务器")
+    p_speedtest.add_argument("--server-id", dest="server_id", help="指定测速服务器 ID")
     p_speedtest.set_defaults(func=cmd_speedtest)
 
-    p_dns = sub.add_parser("dns-cache", help="安装配置本地 unbound DNS 缓存（默认仅本机可用，不对公网开放）")
-    p_dns.add_argument("--apply", action="store_true", help="真正安装/写入并生效；不加则只打印计划")
-    p_dns.add_argument("--allow-cidr", dest="allow_cidr", action="append",
-                        help="额外放行的信任网段（如内网段 10.0.0.0/8），可重复传多次；"
-                             "不传则只允许 127.0.0.1 本机查询，绝不会默认放行公网")
+    p_dns = sub.add_parser("dns-cache", help="安装配置本地 unbound DNS 缓存（默认仅本机可用）")
+    p_dns.add_argument("--apply", action="store_true", help="真正安装/写入并生效")
+    p_dns.add_argument("--allow-cidr", dest="allow_cidr", action="append", help="额外放行的信任网段")
     p_dns.add_argument("--no-disable-systemd-resolved", dest="no_disable_systemd_resolved", action="store_true",
-                        help="不要停用/禁用 systemd-resolved，也不改 /etc/resolv.conf，只安装配置 unbound 本身")
-    p_dns.add_argument("--skip-latency-test", dest="skip_latency_test", action="store_true",
-                        help="配置完不做 ping 延迟测试")
-    p_dns.add_argument("--test-host", dest="test_host", action="append",
-                        help="自定义延迟测试的目标主机，可重复传多次；不传则用默认列表 (1.1.1.1 8.8.8.8 www.baidu.com)")
+                        help="不禁用 systemd-resolved，也不改 /etc/resolv.conf")
+    p_dns.add_argument("--skip-latency-test", dest="skip_latency_test", action="store_true", help="跳过 ping 延迟测试")
+    p_dns.add_argument("--test-host", dest="test_host", action="append", help="自定义延迟测试目标主机")
     p_dns.set_defaults(func=cmd_dns_cache)
 
     args = ap.parse_args()
